@@ -1,0 +1,13 @@
+# Standalone distribution. Add new source types explicitly.
+*
+!/.gitignore
+!/*.swift
+!/Build.sh
+!/Check.sh
+!/feishu_import.py
+!/feishu_import_test.py
+!/task_codex.py
+!/task_codex_test.py
+!/WorkBoard.png
+!/README.md
+!/LICENSE
