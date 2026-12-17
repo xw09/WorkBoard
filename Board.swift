@@ -33,6 +33,9 @@ struct SidebarView: View {
                     filterRow(.all, title: "全部活跃", icon: "tray.2.fill", count: app.activeItems.count, tint: app.accentColor)
                     filterRow(.pinned, title: "置顶优先", icon: "pin.fill", count: app.pinnedCount, tint: .orange)
                     filterRow(.urgent, title: "临期 / 逾期", icon: "flame.fill", count: app.urgentCount, tint: .red)
+                    if app.feishuSyncEnabled || app.feishuTaskCount > 0 {
+                        filterRow(.feishuTasks, title: "飞书任务", icon: "checklist", count: app.feishuTaskCount, tint: .indigo)
+                    }
                     if app.delegatedCount > 0 { filterRow(.delegated, title: "飞书跟进中", icon: "paperplane.fill", count: app.delegatedCount, tint: .blue) }
                 } header: {
                     Text("智能筛选")
@@ -118,6 +121,10 @@ struct SidebarView: View {
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
                 app.filter = filter
+                if filter == .feishuTasks {
+                    app.search = ""
+                    app.confirmSubFilter = .all
+                }
                 if app.section != .board && app.section != .list {
                     app.section = .board
                 }
@@ -133,7 +140,7 @@ struct SidebarView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
-                if count > 0 {
+                if count > 0 || filter == .feishuTasks {
                     Text("\(count)")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
@@ -207,13 +214,14 @@ struct SidebarView: View {
                     Circle()
                         .fill(app.syncWarn ? Color.orange : Color.green)
                         .frame(width: 7, height: 7)
-                    Text(app.isSyncingFeishu ? "正在导入飞书数据…" : app.syncText)
+                    Text(app.isSyncingFeishu ? "正在处理飞书请求…" : app.syncText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
                     Button {
-                        app.showFilterSheet = true
+                        if app.feishuSyncEnabled { app.runFeishu(.sync) }
+                        else { app.showFilterSheet = true }
                     } label: {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11))
@@ -221,7 +229,19 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(app.isSyncingFeishu)
-                    .help("导入飞书任务或日历 (⌘⇧R)")
+                    .help(app.feishuSyncEnabled ? "立即同步飞书任务 (⌘⇧R)" : "导入飞书任务或日历 (⌘⇧R)")
+                }
+
+                if !app.pendingFeishuTasks.isEmpty {
+                    Button { app.showFilterSheet = true } label: {
+                        let issues = app.feishuErrorCount
+                        Label("待同步 \(app.pendingFeishuTasks.count)" + (issues > 0 ? " · 异常 \(issues)" : ""),
+                              systemImage: issues > 0 ? "exclamationmark.triangle.fill" : "arrow.up.circle")
+                            .foregroundStyle(issues > 0 ? Color.orange : app.accentColor)
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看待写入飞书的任务和冲突，含已归档任务")
                 }
 
                 if let st = app.inboxStats, let msgs = st.messages, let chats = st.chats {
@@ -242,7 +262,7 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("打开看板设置与飞书导入")
+                    .help("打开看板设置、飞书同步与导入")
 
                     Button {
                         app.showDigestSheet = true
@@ -359,6 +379,7 @@ private struct CodexActivityView: View {
                 } label: {
                     Label("加入待办", systemImage: "plus")
                 }
+                .help(app.feishuSyncEnabled ? "加入待办并同步到飞书任务" : "加入本机待办")
                 .buttonStyle(.borderedProminent)
                 .tint(app.accentColor)
                 .fixedSize()
@@ -659,7 +680,10 @@ struct WorkBoard: App {
                 }
                 Divider()
                 Button("立即刷新本机数据") { app.reload() }.keyboardShortcut("r", modifiers: .command)
-                Button("导入飞书任务或日历…") { app.showFilterSheet = true }.keyboardShortcut("r", modifiers: [.command, .shift])
+                Button(app.feishuSyncEnabled ? "立即同步飞书任务" : "导入飞书任务或日历…") {
+                    if app.feishuSyncEnabled { app.runFeishu(.sync) }
+                    else { app.showFilterSheet = true }
+                }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(app.isSyncingFeishu)
                 Button("看板设置…") { app.showFilterSheet = true }.keyboardShortcut(",", modifiers: .command)
                 Button("切换右侧详情检查器") {
                     withAnimation { app.inspectorVisible.toggle() }

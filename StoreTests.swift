@@ -120,3 +120,153 @@ expectFailure {
 }
 try check(second.run("PRAGMA quick_check") == [["ok"]])
 print("Optional activity isolation and read-only database checks passed")
+
+// No outbound writes are queued until the user has explicitly enabled sync.
+try check(db.run("SELECT * FROM feishu_outbox").isEmpty)
+try check(db.run("SELECT * FROM feishu_links").isEmpty)
+
+let legacyPath = DB.directory.appendingPathComponent("legacy.sqlite").path
+do {
+    let legacy = try DB(legacyPath)
+    try legacy.save(nil, title: "旧任务", state: "待办", due: "", priority: 0, note: "")
+    try legacy.run("DROP TABLE feishu_links")
+    try legacy.run("DROP TABLE feishu_outbox")
+}
+let beforeRead = try Data(contentsOf: URL(fileURLWithPath: legacyPath))
+do {
+    let legacyReader = try DB(legacyPath, readOnly: true)
+    try check(legacyReader.read(now).first?.title == "旧任务")
+}
+try check(Data(contentsOf: URL(fileURLWithPath: legacyPath)) == beforeRead)
+let upgraded = try DB(legacyPath)
+try check(upgraded.run("PRAGMA user_version") == [["1"]])
+try check(upgraded.run("SELECT * FROM feishu_links").isEmpty)
+try check(upgraded.run("SELECT * FROM feishu_outbox").isEmpty)
+try check(upgraded.read(now).first?.title == "旧任务")
+print("Legacy v1 read-only access and opt-in migration passed")
+
+func verifyOutbox() throws {
+    let store = try DB(":memory:")
+    func read(_ id: Int) throws -> Item { try store.read(now).first { $0.id == id }! }
+    func edit(_ item: Item, title: String? = nil, state: String? = nil, due: String? = nil,
+              priority: Int? = nil, note: String = "") throws -> Item {
+        let result = try store.saveAndReturnID(item, title: title ?? item.title, state: state ?? item.state,
+                                              due: due ?? item.due, priority: priority ?? item.priority, note: note)
+        try check(result == item.id)
+        return try read(result)
+    }
+    func setError(_ id: Int, _ message: String) throws -> Item {
+        try store.run("UPDATE feishu_outbox SET error=?,retry_at=9000 WHERE task=?", [message, String(id)])
+        return try read(id)
+    }
+    func queued(_ item: Item, _ fields: Int) throws {
+        try check(item.pendingFeishu?.fields == fields)
+        try check(item.pendingFeishu?.revision == item.version)
+        try check(item.pendingFeishu?.error == "")
+        try check(item.pendingFeishu?.retryAt == 0)
+    }
+    let old = try store.saveAndReturnID(nil, title: "本机任务", state: "待办", due: "", priority: 0, note: "")
+    try store.run("INSERT INTO meta VALUES('feishu_sync_enabled','0')")
+    let offline = try edit(read(old), title: "离线修改")
+    try check(offline.pendingFeishu == nil)
+    try store.run("UPDATE meta SET v='1' WHERE k='feishu_sync_enabled'")
+    let pinned = try edit(offline, priority: 1, note: "本机备注")
+    try check(pinned.pendingFeishu == nil)
+    let renamed = try edit(pinned, title: "改标题")
+    try queued(renamed, 1)
+    let stale = try setError(old, "冲突 · 标题")
+    let rescheduled = try edit(stale, due: "2030-05-19")
+    try queued(rescheduled, 3)
+    let conflict = try setError(old, "冲突 · 标题")
+    expectFailure { try store.resolveFeishu(stale, decision: .remote) }
+    try check(read(old).version == conflict.version)
+    expectFailure { try store.resolveFeishu(conflict, decision: .retry) }
+    try store.resolveFeishu(conflict, decision: .remote)
+    let remote = try read(old)
+    try queued(remote, 3)
+    try check(remote.pendingFeishu?.resolution == "remote" && remote.version > conflict.version)
+    try store.resolveFeishu(setError(old, "冲突 · 截止日"), decision: .local)
+    try check(read(old).pendingFeishu?.resolution == "local")
+    try store.resolveFeishu(setError(old, "网络异常"), decision: .retry)
+    try check(read(old).pendingFeishu?.resolution == "")
+    let ignored = try edit(read(old), state: "已忽略")
+    try check(ignored.pendingFeishu == nil)
+    try check(edit(ignored, state: "待办").pendingFeishu == nil)
+
+    let direct = try store.saveAndReturnID(nil, title: "手动创建", state: "待办", due: "", priority: 0, note: "")
+    let created = try read(direct)
+    try queued(created, 7)
+    try check(created.inFeishuFilter && created.version != created.id)
+    let candidate = try store.saveAndReturnID(nil, title: "待确认", state: "待确认", due: "", priority: 0, note: "")
+    let pending = try edit(read(candidate), title: "编辑候选")
+    try check(pending.pendingFeishu == nil)
+    let accepted = try edit(pending, state: "待办")
+    try queued(accepted, 7)
+    try check(edit(accepted, state: "待确认").pendingFeishu == nil)
+    let waiting = try edit(read(candidate), state: "等回执")
+    try queued(waiting, 7)
+    try store.mergeTask(source: waiting, into: created, summary: "")
+    try check(read(candidate).pendingFeishu == nil)
+    try check(read(direct).pendingFeishu == created.pendingFeishu)
+
+    let guid = UUID().uuidString.lowercased()
+    let base = "https://applink.feishu.cn/client/"
+    let chat = base + "chat/open?openChatId=example"
+    try store.run("UPDATE tasks SET source=? WHERE id=?", [chat, String(direct)])
+    try store.run("INSERT INTO feishu_links VALUES(?,?)", [String(direct), guid])
+    try store.run("DELETE FROM feishu_outbox")
+    let linked = try read(direct)
+    try check(linked.source == chat && !linked.sourceIsFeishuTask && linked.isFeishuTask)
+    try check(linked.feishuTaskURL?.absoluteString == base + "todo/detail?guid=" + guid)
+    let closed = try edit(linked, state: "已完成")
+    try queued(closed, 4)
+    try check(!closed.inFeishuFilter)
+    try store.run("DELETE FROM feishu_outbox")
+    let reopened = try edit(read(direct), state: "待办")
+    try queued(reopened, 4)
+    try check(reopened.inFeishuFilter && reopened.source == chat)
+
+    let activity = CodexActivity(id: UUID().uuidString, thread: UUID().uuidString, title: "保留对话", taskID: nil)
+    try store.run("INSERT INTO codex_activity VALUES(?,?,?,?,NULL)",
+                  [activity.thread, activity.id, activity.title, String(Date().timeIntervalSince1970)])
+    let retained = try store.keepCodexActivity(activity)
+    let kept = try read(retained)
+    try queued(kept, 7)
+    try check(store.keepCodexActivity(activity) == retained)
+    try check(read(retained).version == kept.version)
+    try store.run("INSERT INTO feishu_links VALUES(?,?)", [String(retained), UUID().uuidString])
+    let attached = try read(retained)
+    try check(attached.source == "codex://threads/" + activity.thread && attached.isFeishuTask)
+    try store.run("CREATE TRIGGER forced_abort BEFORE INSERT ON feishu_outbox BEGIN SELECT RAISE(ABORT,'test'); END")
+    expectFailure { _ = try edit(attached, title: "回滚") }
+    try check(read(retained).version == attached.version)
+    try check(read(retained).title == attached.title)
+}
+try verifyOutbox()
+print("Opt-in queue, concurrent conflicts, linked sources, rollback and stale decisions passed")
+
+func verifyPolling() throws {
+    var timer = FeishuSyncSchedule()
+    let edits = (1...21).map { FeishuOutbox(revision: $0, fields: 7, error: "", resolution: "", retryAt: 0) }
+    try check(timer.shouldSync(now: 100, pending: []))
+    timer.started(now: 100, pending: edits)
+    timer.finished(now: 101, success: true)
+    try check(!timer.shouldSync(now: 104, pending: [edits[0]]))
+    try check(timer.shouldSync(now: 104, pending: [edits[20]]))
+    timer.finished(now: 106, success: false)
+    try check(!timer.shouldSync(now: 109, pending: edits))
+    try check(timer.shouldSync(now: 166, pending: []))
+    timer.started(now: 166, pending: [])
+    timer.finished(now: 167, success: true)
+    let retry = FeishuOutbox(revision: 22, fields: 1, error: "稍后重试", resolution: "", retryAt: 180)
+    try check(!timer.shouldSync(now: 179, pending: [retry]))
+    try check(timer.shouldSync(now: 180, pending: [retry]))
+}
+try verifyPolling()
+let syncStatus = FeishuTaskSync(meta: [
+    "feishu_tasks_until": "2030-05-19T06:30:10-07:00",
+    "feishu_tasks_stats": #"{"total":8,"added":4,"updated":2,"completed":1,"reopened":0,"unresolved":0,"pushed":2}"#
+])
+try check(syncStatus.lastSuccess == ISO8601DateFormatter().date(from: "2030-05-19T13:30:10Z"))
+try check(syncStatus.stats?.pushed == 2 && !syncStatus.needsAttention)
+print("Sync polling, batched outbox and failure backoff passed")

@@ -494,6 +494,17 @@ struct ListTaskRow: View {
                         .lineLimit(1)
                 }
                 HStack(spacing: 8) {
+                    if let pending = item.pendingFeishu {
+                        Label(pending.badge, systemImage: pending.error.isEmpty ? "arrow.up.circle" : "exclamationmark.triangle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(pending.error.isEmpty ? app.accentColor : Color.orange)
+                            .help(pending.error.isEmpty ? "正在等待同步到飞书任务" : pending.error)
+                    } else if item.isFeishuTask {
+                        Label("飞书任务", systemImage: "checklist")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.indigo)
+                            .help(app.feishuSyncEnabled ? "标题、截止日与完成状态双向同步" : "双向同步已关闭")
+                    }
                     Text(item.plan.reason).font(.caption).foregroundStyle(.secondary)
                     ForEach(meta.tags.prefix(3), id: \.self) { tag in
                         Text("#\(tag)")

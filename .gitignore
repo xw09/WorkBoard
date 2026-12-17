@@ -6,6 +6,8 @@
 !/Check.sh
 !/feishu_import.py
 !/feishu_import_test.py
+!/feishu_sync.py
+!/feishu_sync_test.py
 !/task_codex.py
 !/task_codex_test.py
 !/WorkBoard.png

@@ -605,6 +605,13 @@ struct TaskCard: View {
                     }
                 }
 
+                if let pending = item.pendingFeishu {
+                    Label(pending.badge, systemImage: pending.error.isEmpty ? "arrow.up.circle" : "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(pending.error.isEmpty ? app.accentColor : Color.orange)
+                        .help(pending.error.isEmpty ? "正在等待同步到飞书任务" : pending.error)
+                }
+
                 // Footer Row
                 HStack(spacing: 6) {
                     if let alert = app.unseenReplyAlert(for: item) {
@@ -641,6 +648,15 @@ struct TaskCard: View {
 
                     if let action = sourceAction {
                         sourceChip(action)
+                    }
+
+                    if !item.sourceIsFeishuTask, let url = item.feishuTaskURL {
+                        Button { NSWorkspace.shared.open(url) } label: {
+                            Image(systemName: "checklist").foregroundStyle(.indigo)
+                        }
+                        .buttonStyle(.plain)
+                        .help("在飞书中打开任务详情")
+                        .accessibilityLabel("打开飞书任务")
                     }
 
                     if !item.due.isEmpty {
@@ -711,7 +727,7 @@ struct TaskCard: View {
             Button { NSWorkspace.shared.open(url) } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "arrow.up.right.square")
-                    Text("飞书")
+                    Text(item.sourceIsFeishuTask ? "飞书任务" : "飞书")
                 }
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -720,7 +736,7 @@ struct TaskCard: View {
                 .background(Color.primary.opacity(0.055), in: Capsule())
             }
             .buttonStyle(.plain)
-            .help("在飞书中打开原消息")
+            .help(item.sourceIsFeishuTask ? "在飞书中打开任务详情" : "在飞书中打开原消息")
         case .localPath(let url, _):
             Button { NSWorkspace.shared.open(url) } label: {
                 HStack(spacing: 3) {
@@ -858,12 +874,15 @@ struct TaskCard: View {
             NSPasteboard.general.setString("\(item.key) \(item.title)", forType: .string)
             app.showToast("已复制「\(item.key)」标题")
         } label: { Label("复制编号与标题", systemImage: "doc.on.doc") }
+        if !item.sourceIsFeishuTask, let url = item.feishuTaskURL {
+            Button { NSWorkspace.shared.open(url) } label: { Label("打开飞书任务", systemImage: "checklist") }
+        }
         if let action = sourceAction {
             switch action {
             case .codex(let url):
                 Button { NSWorkspace.shared.open(url) } label: { Label("回到 Codex 原对话", systemImage: "arrow.up.right.square") }
             case .feishu(let url):
-                Button { NSWorkspace.shared.open(url) } label: { Label("打开飞书来源", systemImage: "arrow.up.right.square") }
+                Button { NSWorkspace.shared.open(url) } label: { Label(item.sourceIsFeishuTask ? "打开飞书任务" : "打开飞书来源", systemImage: "arrow.up.right.square") }
                 if extractFeishuChatID(item.source) != nil && item.phase.isEmpty {
                     Button(role: .destructive) {
                         app.muteSourceChat(for: item)

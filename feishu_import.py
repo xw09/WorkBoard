@@ -1,5 +1,6 @@
 """Manual import only. Reads the signed-in user's tasks or primary calendar."""
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,21 @@ def cli():
     if not found:
         raise ImportFailure("未找到 lark-cli，请先安装并登录。")
     return found
+
+
+def identity():
+    proc = subprocess.run([cli(), "auth", "status", "--json"], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=12,
+                          env=dict(os.environ, LARKSUITE_CLI_NO_UPDATE_NOTIFIER="1",
+                                   LARKSUITE_CLI_NO_SKILLS_NOTIFIER="1"))
+    if proc.returncode:
+        raise ImportFailure("请先用 lark-cli 登录本人账号。")
+    data = json.loads(proc.stdout)
+    user = data.get("identities", {}).get("user", {})
+    owner, app = user.get("openId"), data.get("appId")
+    if not owner or not app or user.get("status") not in (None, "ready"):
+        raise ImportFailure("请先用 lark-cli 登录本人账号。")
+    return owner, hashlib.sha256(json.dumps([app, owner]).encode()).hexdigest()
 
 
 def read_rows(kind, start, end):
@@ -95,6 +111,8 @@ def meetings(rows, start, end):
 
 def insert_tasks(db, rows, now):
     count = 0
+    linked = {r[0] for r in db.execute("SELECT guid FROM feishu_links")} if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='feishu_links'").fetchone() else set()
     for row in rows:
         if (row.get("completed_at") not in (None, "", 0, "0")
                 or row.get("completed") is True or row.get("complete") is True
@@ -104,7 +122,9 @@ def insert_tasks(db, rows, now):
         name = title(row)
         if not name or not isinstance(guid, str) or not re.fullmatch(r"[\w-]{1,128}", guid, re.ASCII):
             raise ValueError
-        link = "https://applink.feishu.cn/client/todo/task?guid=" + guid
+        if guid.lower() in linked:
+            continue
+        link = "https://applink.feishu.cn/client/todo/detail?guid=" + guid
         inserted = db.execute("""INSERT INTO tasks(origin,title,source,state)
                                  VALUES(?,?,?,'待确认') ON CONFLICT(origin) DO NOTHING""",
                               ("feishu/task/" + guid, name, link))
@@ -116,7 +136,8 @@ def insert_tasks(db, rows, now):
         if isinstance(due, dict) and due.get("timestamp") in ("0", 0):
             due = None
         if due and due != "0":
-            day = dt.date.fromtimestamp(timestamp(due)).isoformat()
+            day = (dt.datetime.fromtimestamp(timestamp(due), dt.timezone.utc).date()
+                   if isinstance(due,dict) and due.get("is_all_day") else dt.date.fromtimestamp(timestamp(due))).isoformat()
             db.execute("INSERT INTO desktop_plan(task,due,priority) VALUES(?,?,0)", (task, day))
         count += 1
     return count
@@ -133,7 +154,15 @@ def run(kind):
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] != 1:
             raise ImportFailure("工作看板任务库版本不匹配。")
+        settings = dict(db.execute("SELECT k,v FROM meta WHERE k LIKE 'feishu_sync_%'"))
+        if kind == "tasks" and settings.get("feishu_sync_enabled") == "1":
+            raise ImportFailure("已启用双向同步，请使用立即同步。")
+        binding = settings.get("feishu_sync_binding")
+        if binding and identity()[1] != binding:
+            raise ImportFailure("请切回本机任务库绑定的飞书账号。")
         rows = read_rows(kind, start, end)
+        if binding and identity()[1] != binding:
+            raise ImportFailure("账号已变化，导入已取消。")
         now = int(time.time())
         with db:
             if kind == "tasks":

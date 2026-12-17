@@ -38,7 +38,7 @@ struct SidebarMascotCard: View {
     private var statusLine: String {
         if let q = customQuote { return q }
         if app.isSyncingFeishu {
-            return "正在帮你导入飞书数据 ♪"
+            return "正在处理飞书请求 ♪"
         }
         if app.unseenReplyCount > 0 {
             return "收到 \(app.unseenReplyCount) 条新回执，点我直接看~"

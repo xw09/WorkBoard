@@ -75,6 +75,10 @@ struct TriageSheet: View {
 
                         Spacer()
 
+                        if !item.sourceIsFeishuTask, let url = item.feishuTaskURL {
+                            Button("查看飞书任务") { NSWorkspace.shared.open(url) }
+                                .controlSize(.small)
+                        }
                         if case .codex(let url) = sourceAct {
                             Button { NSWorkspace.shared.open(url) } label: {
                                 Label("回到 Codex (O)", systemImage: "arrow.up.right.square")
@@ -83,7 +87,7 @@ struct TriageSheet: View {
                             .controlSize(.small)
                         } else if case .feishu(let url) = sourceAct {
                             Button { NSWorkspace.shared.open(url) } label: {
-                                Label("看飞书原文 (O)", systemImage: "arrow.up.right.square")
+                                Label(item.sourceIsFeishuTask ? "查看飞书任务 (O)" : "看飞书原文 (O)", systemImage: "arrow.up.right.square")
                                     .font(.caption.weight(.medium))
                             }
                             .buttonStyle(.bordered)

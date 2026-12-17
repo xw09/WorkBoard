@@ -99,7 +99,11 @@ struct CommandPaletteSheet: View {
             ("待确认 · 极速键盘分拣模式", "bolt.horizontal.circle.fill", .orange, "⌘T", { dismiss(); app.showTriageSheet = true }),
             ("打开全局随手记（任意 App 可用）", "square.and.pencil", app.accentColor, "⌥Space", { dismiss(); GlobalQuickEntry.shared.show() }),
             ("新增工作任务", "plus.circle.fill", app.accentColor, "⌘N", { dismiss(); app.showNewTaskSheet = true }),
-            ("导入飞书任务或日历", "arrow.triangle.2.circlepath", .green, "⌘⇧R", { dismiss(); app.showFilterSheet = true }),
+            (app.feishuSyncEnabled ? "立即同步飞书任务" : "导入飞书任务或日历", "arrow.triangle.2.circlepath", .green, "⌘⇧R", {
+                dismiss()
+                if app.feishuSyncEnabled { app.runFeishu(.sync) }
+                else { app.showFilterSheet = true }
+            }),
             ("看板设置与通知", "line.3.horizontal.decrease.circle.fill", .orange, "⌘,", { dismiss(); app.showFilterSheet = true }),
             ("生成今日简报 / 本周复盘（Markdown）", "doc.text.fill", .indigo, "⌘⇧D", { dismiss(); app.showDigestSheet = true }),
             ("切换桌宠悬浮模式", "sparkles", Color(red: 0.94, green: 0.45, blue: 0.58), "桌宠", { dismiss(); Floating.shared.showPetMode() }),
@@ -344,8 +348,107 @@ struct InboxFeedbackSheet: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) private var dismiss
 
+    @State private var confirmEnable = false
+    @State private var confirmDisable = false
+
+    private var taskSyncPanel: some View {
+        let tasks = app.feishuTaskSync
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("飞书任务 · 本机在办 \(app.feishuTaskCount) 项", systemImage: "checklist")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Text(tasks.lastSuccess.map { "上次成功 \(fmt($0, "MM/dd HH:mm:ss"))" } ?? "暂无成功记录")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if let error = app.feishuFailure ?? tasks.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+            if let stats = tasks.stats {
+                Text("上次读取 \(stats.total) 项 · \(stats.changes)")
+                    .monospacedDigit()
+                if stats.unresolved > 0 {
+                    Text("\(stats.unresolved) 项待核对，请检查待同步列表与飞书任务状态。")
+                        .foregroundStyle(.orange)
+                }
+            }
+            Text("手动新建、加入待办或接受候选后，标题、截止日、完成和重开状态会与飞书双向同步。忽略、置顶、备注和标签只在本机生效，忽略不会删除飞书任务。")
+                .foregroundStyle(.secondary)
+            if !app.pendingFeishuTasks.isEmpty {
+                Divider()
+                Text("待写入飞书 \(app.pendingFeishuTasks.count) · 异常 \(app.feishuErrorCount) · 含归档任务")
+                    .fontWeight(.semibold)
+                ForEach(app.pendingFeishuTasks) { item in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Button {
+                            app.search = ""
+                            app.confirmSubFilter = .all
+                            app.filter = .all
+                            app.section = item.plan.lane == 3 ? .archive : .board
+                            app.select(item)
+                            dismiss()
+                        } label: {
+                            Text("\(item.key) · \(item.title)").lineLimit(1)
+                        }
+                        .buttonStyle(.link)
+                        .help("查看任务详情")
+                        FeishuOutboxView(item: item)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+        }
+        .font(.caption)
+        .padding(12)
+        .background(app.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var feishuControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("飞书任务", systemImage: "checklist").font(.headline)
+                Spacer()
+                if app.isSyncingFeishu { ProgressView().controlSize(.small) }
+                if app.feishuSyncEnabled {
+                    Button("立即同步") { app.runFeishu(.sync) }
+                    Button("关闭双向同步") { confirmDisable = true }
+                } else {
+                    Button("启用双向同步") { confirmEnable = true }
+                        .buttonStyle(.borderedProminent)
+                        .tint(app.accentColor)
+                }
+            }
+            .disabled(app.isSyncingFeishu)
+            if app.feishuSyncEnabled {
+                Text("仅在应用运行时同步，每分钟检查一次。保存修改后通常在几秒内尝试写入。共享任务的修改对协作者可见，完成状态按飞书规则生效。")
+                taskSyncPanel
+            } else {
+                Text("默认只保存在本机。连接飞书需先安装 lark-cli 并登录自己的账号。双向同步会绑定当前账号，读取由你负责的任务，并将新建或接受的待办写入飞书。")
+                Text("修改旧任务的标题、截止日、完成或重开状态也会同步。忽略、置顶、备注和标签只在本机生效。")
+            }
+            Divider()
+            Label("手动导入", systemImage: "square.and.arrow.down").font(.headline)
+            HStack {
+                Button("只读导入未完成任务") { app.runFeishu(.tasks) }
+                    .disabled(app.feishuSyncEnabled)
+                Button("导入 7 天日历") { app.runFeishu(.calendar) }
+            }
+            .disabled(app.isSyncingFeishu)
+            Text(app.feishuSyncEnabled
+                ? "双向同步已接管任务。日历仍需手动导入，每次会替换上次快照。"
+                : "只读导入不会修改飞书。新任务进入「待确认」，已有任务保持不变。日历每次替换上次快照。")
+                .foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             Label("看板设置", systemImage: "slider.horizontal.3").font(.title2.bold())
             Toggle("会议和固定任务开始前 5 分钟提醒", isOn: $app.notificationsEnabled)
                 .onChange(of: app.notificationsEnabled) {
@@ -354,16 +457,10 @@ struct InboxFeedbackSheet: View {
             Toggle("完成任务时播放提示音", isOn: $app.celebrationSoundEnabled)
             Toggle("显示看板背景文字", isOn: $app.showBackgroundSlogan)
             Divider()
-            Label("飞书导入", systemImage: "square.and.arrow.down").font(.headline)
-            Text("可选功能。请先在本机安装 lark-cli 并登录自己的账号。仅在点击下方按钮后读取所选数据，不会回写飞书或读取聊天记录。")
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("导入我的未完成任务") { app.importFeishu("tasks") }
-                Button("导入 7 天日历") { app.importFeishu("calendar") }
-                if app.isSyncingFeishu { ProgressView().controlSize(.small) }
-            }.disabled(app.isSyncingFeishu)
-            Text("新增任务放在「待确认」。再次导入会跳过已有任务，日历则用新快照替换旧快照。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                feishuControls.padding(.trailing, 6)
+            }
+            .frame(height: app.feishuSyncEnabled ? 328 : 240)
             if !app.importMessage.isEmpty {
                 Text(app.importMessage).font(.callout).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -376,6 +473,18 @@ struct InboxFeedbackSheet: View {
         }
         .toggleStyle(.checkbox)
         .padding(24)
-        .frame(width: 500)
+        .frame(width: 546)
+        .alert("启用飞书任务双向同步？", isPresented: $confirmEnable) {
+            Button("取消", role: .cancel) {}
+            Button("确认启用") { app.runFeishu(.enable) }
+        } message: {
+            Text("将绑定当前 lark-cli 账号并读取你负责的任务。新建任务、加入待办、接受候选或修改旧任务时，会向飞书写入标题、截止日和完成状态，重开也会同步。共享任务的修改对协作者可见，完成状态按飞书规则生效。备注、标签和置顶仅留在本机。")
+        }
+        .alert("关闭飞书任务双向同步？", isPresented: $confirmDisable) {
+            Button("取消", role: .cancel) {}
+            Button("确认关闭") { app.runFeishu(.disable) }
+        } message: {
+            Text("停止自动同步并取消尚未发出的修改。任务保留在本机，已同步的飞书任务也会保留。")
+        }
     }
 }

@@ -274,7 +274,7 @@ struct QuickEntryView: View {
             }
 
             HStack {
-                Text("全局随手记 · 任意应用按 ⌥Space 随时呼出")
+                Text(app.feishuSyncEnabled ? "⌥Space 全局随手记 · 保存后将同步到飞书任务" : "全局随手记 · 任意应用按 ⌥Space 随时呼出")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 Spacer()

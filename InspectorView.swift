@@ -1,6 +1,42 @@
 import SwiftUI
 import AppKit
 
+struct FeishuOutboxView: View {
+    @EnvironmentObject var app: AppState
+    let item: Item
+
+    var body: some View {
+        if let pending = item.pendingFeishu {
+            VStack(alignment: .leading, spacing: 5) {
+                Label("\(pending.badge) · \(pending.fieldNames)",
+                      systemImage: pending.error.isEmpty ? "arrow.up.circle" : "exclamationmark.triangle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(pending.error.isEmpty ? app.accentColor : Color.orange)
+                if !pending.error.isEmpty {
+                    Text(pending.error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        if pending.isConflict {
+                            choice(.remote)
+                            choice(.local)
+                        } else {
+                            choice(.retry)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func choice(_ decision: FeishuOutbox.Decision) -> some View {
+        Button(decision.label) { app.resolveFeishu(item, decision: decision) }
+    }
+}
+
 // MARK: - Right-Side Native macOS Task Inspector
 
 struct InspectorView: View {
@@ -87,7 +123,7 @@ struct InspectorView: View {
                             case .feishu(let url):
                                 HStack(spacing: 10) {
                                     Button { NSWorkspace.shared.open(url) } label: {
-                                        Label("查看飞书来源 ↗", systemImage: "arrow.up.right.square")
+                                        Label(item.sourceIsFeishuTask ? "查看飞书任务 ↗" : "查看飞书来源 ↗", systemImage: "arrow.up.right.square")
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(app.accentColor)
                                     }
@@ -118,6 +154,7 @@ struct InspectorView: View {
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
+                        if app.feishuSyncEnabled || item.isFeishuTask { feishuTaskDetails }
                     }
 
                     if codexThreadURL(item.source) != nil {
@@ -430,6 +467,33 @@ struct InspectorView: View {
         }
     }
 
+    private var feishuTaskDetails: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !item.sourceIsFeishuTask, let url = item.feishuTaskURL {
+                Button { NSWorkspace.shared.open(url) } label: {
+                    Label("查看飞书任务 ↗", systemImage: "checklist")
+                        .foregroundStyle(app.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+            if app.feishuSyncEnabled { FeishuOutboxView(item: item) }
+            if !app.feishuSyncEnabled {
+                Text("双向同步已关闭。看板中的改动只保存在本机。")
+            } else if item.isFeishuTask {
+                Text("标题、截止日、完成和重开状态双向同步。更改日期会保留原有时分。")
+                Text("共享任务的修改对协作者可见，完成状态按飞书规则生效。")
+            } else if item.plan.lane == 2 {
+                Text("接受为待办后才会同步到飞书任务。")
+            } else if item.state != "已忽略" {
+                Text("修改标题、截止日或标记完成、重开时，会同步到飞书任务。")
+            }
+            Text("忽略、置顶、备注和标签只在本机生效。")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func inspectorCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
             .padding(12)
@@ -538,7 +602,7 @@ struct NewTaskSheet: View {
                     .font(.title3.bold())
                     .foregroundStyle(app.accentColor)
                 Spacer()
-                Text("同步写入本机任务库")
+                Text(app.feishuSyncEnabled ? "标题、截止日将同步到飞书任务" : "保存在本机")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

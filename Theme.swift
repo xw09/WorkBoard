@@ -468,6 +468,7 @@ enum SmartFilter: Hashable {
     case all
     case pinned
     case urgent
+    case feishuTasks
     case delegated
     case tag(String)
     case person(String)
@@ -478,6 +479,7 @@ enum SmartFilter: Hashable {
         case .all: return "全部任务"
         case .pinned: return "置顶优先"
         case .urgent: return "临期 / 逾期"
+        case .feishuTasks: return "飞书任务"
         case .delegated: return "飞书跟进中"
         case .tag(let t): return "#\(t)"
         case .person(let p): return "@\(p)"
@@ -532,7 +534,11 @@ final class AppState: ObservableObject {
     @Published var pinnedSlots: [PinnedSlot] = []
     @Published var weeklyCompletedMap: [Int: Double] = [:]
     @Published var todayCompleted: Int = 0
-    @Published var isSyncingFeishu: Bool = false
+    @Published private(set) var isSyncingFeishu = false
+    @Published private(set) var feishuSyncEnabled = false
+    @Published private(set) var feishuTaskSync = FeishuTaskSync(meta: [:])
+    @Published private(set) var feishuFailure: String?
+    private var schedule = FeishuSyncSchedule()
     @Published var agenda: Agenda = Agenda(slots: [], updated: 0, status: "尚未读取")
     @Published var syncText: String = "正在读取任务库"
     @Published var syncWarn: Bool = false
@@ -611,7 +617,7 @@ final class AppState: ObservableObject {
         reload()
         refreshCancellable = Timer.publish(every: 3, on: .main, in: .common)
             .autoconnect()
-            .sink { [weak self] _ in self?.reload() }
+            .sink { [weak self] _ in self?.reload(fromTimer: true) }
     }
 
     func applyAppearance() {
@@ -619,7 +625,7 @@ final class AppState: ObservableObject {
         Floating.shared.refreshAppearance()
     }
 
-    func reload() {
+    func reload(fromTimer: Bool = false) {
         do {
             now = Date()
             let db = try DB()
@@ -644,8 +650,19 @@ final class AppState: ObservableObject {
             let meta = Dictionary(uniqueKeysWithValues: try db.run("SELECT k,v FROM meta").map { ($0[0], $0[1]) })
             agenda = Agenda.read(fallbackItems: loaded, now: now, snapshot: meta["calendar_snapshot"], pinned: fixedSlots)
             let last = max(Double(meta["tasks_imported_at"] ?? "") ?? 0, agenda.updated)
-            syncWarn = false
-            syncText = last > 0 ? "最近导入 " + fmt(Date(timeIntervalSince1970: last), "MM/dd HH:mm") : "本机模式 · 自动保存"
+            feishuSyncEnabled = meta["feishu_sync_enabled"] == "1"
+            feishuTaskSync = FeishuTaskSync(meta: meta)
+            if feishuSyncEnabled {
+                syncWarn = feishuTaskSync.needsAttention || feishuErrorCount > 0 || feishuFailure != nil
+                let label = feishuTaskSync.error != nil || feishuFailure != nil ? "同步异常 · " : "双向同步 "
+                syncText = label + (feishuTaskSync.lastSuccess.map { fmt($0, "MM/dd HH:mm") } ?? "等待首次同步")
+                if fromTimer && !isSyncingFeishu && schedule.shouldSync(now: now.timeIntervalSince1970, pending: rows.compactMap(\.pendingFeishu)) {
+                    runFeishu(.sync, automatic: true)
+                }
+            } else {
+                syncWarn = false
+                syncText = last > 0 ? "最近导入 " + fmt(Date(timeIntervalSince1970: last), "MM/dd HH:mm") : "本机模式 · 自动保存"
+            }
             SystemNotificationManager.shared.evaluate(app: self)
         } catch {
             codexActivity = nil
@@ -678,6 +695,10 @@ final class AppState: ObservableObject {
         }.count
     }
     var delegatedCount: Int { activeItems.filter { !$0.phase.isEmpty }.count }
+    var feishuTaskCount: Int { rows.filter(\.inFeishuFilter).count }
+    // Completion can put a task into the archive before the write reaches Feishu.
+    var pendingFeishuTasks: [Item] { rows.filter { $0.pendingFeishu != nil } }
+    var feishuErrorCount: Int { pendingFeishuTasks.filter { $0.pendingFeishu?.error.isEmpty == false }.count }
     var nextStepFocus: [Item] { Array(rows.filter { $0.plan.lane == 0 }.prefix(3)) }
     var completionRate: Double {
         guard !rows.isEmpty else { return 0 }
@@ -724,6 +745,7 @@ final class AppState: ObservableObject {
         case .urgent:
             if let d = dueDateDaysOffset(item.due, now: now), d <= 2 { return true }
             return item.plan.reason.contains("逾期") || item.plan.reason.contains("今天") || item.plan.reason.contains("明天")
+        case .feishuTasks: return item.inFeishuFilter
         case .delegated: return !item.phase.isEmpty
         case .tag(let tag): return meta(for: item.id).tags.contains(tag)
         case .person(let person): return collaboratorName(for: item) == person
@@ -1216,19 +1238,48 @@ final class AppState: ObservableObject {
         }
     }
 
-    func importFeishu(_ kind: String) {
-        guard !isSyncingFeishu, ["tasks", "calendar"].contains(kind) else { return }
-        guard let script = Bundle.main.url(forResource: "feishu_import", withExtension: "py") else {
-            importMessage = "找不到导入组件，请重新构建 WorkBoard。"
+    func resolveFeishu(_ item: Item, decision: FeishuOutbox.Decision) {
+        guard feishuSyncEnabled else { return }
+        do {
+            try DB().resolveFeishu(item, decision: decision)
+            reload()
+            showToast("\(item.key) 已提交「\(decision.label)」，等待同步")
+        } catch {
+            reload()
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    enum FeishuCommand: String {
+        case tasks, calendar, enable, disable, sync
+        var isImport: Bool { self == .tasks || self == .calendar }
+    }
+
+    func runFeishu(_ command: FeishuCommand, automatic: Bool = false) {
+        guard !isSyncingFeishu else {
+            if !automatic { importMessage = "飞书请求尚未结束，请稍后重试。" }
             return
         }
+        switch command {
+        case .disable, .sync: guard feishuSyncEnabled else { return }
+        case .enable, .tasks: guard !feishuSyncEnabled else { return }
+        case .calendar: break
+        }
+        let resource = command.isImport ? "feishu_import" : "feishu_sync"
+        guard let script = Bundle.main.url(forResource: resource, withExtension: "py") else {
+            finishFeishu(command, success: false, message: "缺少飞书组件，请重新构建 WorkBoard。", automatic: automatic)
+            return
+        }
+        if command == .sync {
+            schedule.started(now: Date().timeIntervalSince1970, pending: rows.compactMap(\.pendingFeishu))
+        }
         isSyncingFeishu = true
-        importMessage = "正在读取飞书数据…"
+        if !automatic { importMessage = "正在处理飞书请求…" }
         let home = DB.directory.path
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            p.arguments = ["-I", "-B", script.path, kind]
+            p.arguments = ["-I", "-B", script.path, command.rawValue]
             var env = ProcessInfo.processInfo.environment
             env["WORKBOARD_HOME"] = home
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -1237,25 +1288,48 @@ final class AppState: ObservableObject {
             p.standardOutput = pipe
             p.standardInput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
-            var message = "导入失败，请检查 Python 3 和 lark-cli 的安装与登录状态。"
+            var success = false
+            var message = "操作失败，请检查 Python 3 和 lark-cli 的安装与登录状态。"
             do {
                 try p.run()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                if p.terminationStatus == 0, let count = result?["count"] as? Int {
-                    message = kind == "tasks" ? "新增 \(count) 条待确认，已有任务保持不变。" : "已导入未来 7 天的 \(count) 段日历占用。"
+                if p.terminationStatus == 0, command.isImport, let count = result?["count"] as? Int {
+                    success = true
+                    message = command == .tasks ? "新增 \(count) 条待确认，已有任务保持不变。" : "已导入未来 7 天的 \(count) 段日历占用。"
+                } else if p.terminationStatus == 0, !command.isImport,
+                          let text = result?["message"] as? String,
+                          let enabled = result?["enabled"] as? Bool, enabled == (command != .disable) {
+                    success = true
+                    message = text
                 } else if let error = result?["error"] as? String {
                     message = error
                 }
-            } catch { /* Keep a generic error without printing account details. */ }
-            let result = message
+            } catch { /* Never display raw CLI output or account details. */ }
+            let outcome = (success, message)
             DispatchQueue.main.async {
-                AppState.shared.isSyncingFeishu = false
-                AppState.shared.importMessage = result
-                AppState.shared.reload()
+                AppState.shared.finishFeishu(command, success: outcome.0, message: outcome.1, automatic: automatic)
             }
         }
+    }
+
+    private func finishFeishu(_ command: FeishuCommand, success: Bool, message: String, automatic: Bool) {
+        isSyncingFeishu = false
+        if !command.isImport {
+            feishuFailure = success ? nil : message
+            if success && command == .disable {
+                schedule = FeishuSyncSchedule()
+            } else {
+                schedule.finished(now: Date().timeIntervalSince1970, success: success)
+            }
+        }
+        if !automatic {
+            // Sync status and errors are already displayed in the live panel.
+            importMessage = command == .sync ? "" : message
+            showToast(message, isError: !success)
+        }
+        reload()
     }
 
     func generateDailyDigestMarkdown(includeConfirm: Bool = true, includeArchive: Bool = true) -> String {

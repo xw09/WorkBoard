@@ -427,7 +427,7 @@ struct MenuBarPopoverView: View {
 
             // Quick Add Input
             HStack(spacing: 6) {
-                TextField("快速添加待办任务，回车保存...", text: $quickTitle)
+                TextField(app.feishuSyncEnabled ? "回车新增并同步到飞书任务" : "快速添加待办任务，回车保存...", text: $quickTitle)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
                     .onSubmit { quickAdd() }

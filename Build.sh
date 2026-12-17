@@ -23,8 +23,8 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>WorkBoard</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>CFBundleShortVersionString</key><string>1.0.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -35,7 +35,7 @@ xcrun swiftc -module-cache-path "$cache" -swift-version 5 \
     CompanionSettings.swift MascotView.swift SystemBridge.swift TriageView.swift \
     CommandAndDigestViews.swift KanbanView.swift ScheduleAndListViews.swift InspectorView.swift \
     Float.swift TaskCodexPanel.swift Board.swift -o "$app/MacOS/WorkBoard"
-install -m 644 task_codex.py feishu_import.py "$app/Resources"
+install -m 644 task_codex.py feishu_import.py feishu_sync.py "$app/Resources"
 xcrun swift -module-cache-path "$cache" Icon.swift "$app/Resources/Board.icns"
 codesign --force -s - "$bundle"
 codesign --verify --strict "$bundle"

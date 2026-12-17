@@ -11,7 +11,91 @@ struct CodexActivity: Identifiable, Equatable {
 struct Item: Identifiable {
     let id: Int, title: String, state: String, source: String, phase: String, due: String, priority: Int, version: Int
     let plan: Plan
+    var linkedFeishuGUID: String? = nil
+    var pendingFeishu: FeishuOutbox? = nil
     var key: String { "T\(id)" }
+
+    var sourceIsFeishuTask: Bool {
+        let base = "https://applink.feishu.cn/client/todo/"
+        guard source.hasPrefix(base) else { return false }
+        let tail = source.dropFirst(base.count)
+        for path in ["detail?guid=", "task?guid="] where tail.hasPrefix(path) {
+            let guid = String(tail.dropFirst(path.count))
+            return guid.count == 36 && UUID(uuidString: guid) != nil
+        }
+        return false
+    }
+
+    // The original message, conversation or report remains independently accessible.
+    var feishuTaskURL: URL? {
+        if sourceIsFeishuTask { return URL(string: source) }
+        guard let guid = linkedFeishuGUID, guid.count == 36, UUID(uuidString: guid) != nil else { return nil }
+        return URL(string: "https://applink.feishu.cn/client/todo/detail?guid=" + guid)
+    }
+
+    var isFeishuTask: Bool { feishuTaskURL != nil }
+    var inFeishuFilter: Bool { plan.lane != 3 && (isFeishuTask || pendingFeishu != nil) }
+}
+
+struct FeishuOutbox: Equatable {
+    let revision: Int
+    let fields: Int
+    let error: String
+    let resolution: String
+    let retryAt: Double
+
+    enum Decision: String {
+        case retry = "", remote = "remote", local = "local"
+        var label: String {
+            switch self {
+            case .retry: return "重试"
+            case .remote: return "采用飞书"
+            case .local: return "采用本机"
+            }
+        }
+    }
+
+    var isConflict: Bool { error.hasPrefix("冲突") }
+    var badge: String {
+        if isConflict { return "同步冲突" }
+        if !error.isEmpty { return "同步失败" }
+        if resolution == "remote" { return "待采用飞书" }
+        if resolution == "local" { return "待采用本机" }
+        return "待同步"
+    }
+
+    var fieldNames: String {
+        [(1, "标题"), (2, "截止日"), (4, "完成状态")]
+            .compactMap { fields & $0.0 != 0 ? $0.1 : nil }
+            .joined(separator: "、")
+    }
+}
+
+// The app's three-second UI timer drives this schedule. A failed command waits
+// for the normal poll. A new revision can run sooner than an old pending write.
+struct FeishuSyncSchedule {
+    private var nextPoll: TimeInterval = 0
+    private var blockedUntil: TimeInterval = 0
+    private var attempted = Set<Int>()
+
+    func shouldSync(now: TimeInterval, pending: [FeishuOutbox]) -> Bool {
+        guard now >= blockedUntil else { return false }
+        if now >= nextPoll { return true }
+        return pending.contains {
+            !$0.isConflict && $0.retryAt <= now && !attempted.contains($0.revision)
+                && ($0.error.isEmpty || $0.retryAt > 0)
+        }
+    }
+
+    mutating func started(now: TimeInterval, pending: [FeishuOutbox]) {
+        // Match the bridge's batch limit so a backlog can drain on the next tick.
+        attempted = Set(pending.filter { $0.retryAt <= now }.map(\.revision).sorted().prefix(20))
+    }
+
+    mutating func finished(now: TimeInterval, success: Bool) {
+        nextPoll = now + 60
+        blockedUntil = success ? 0 : nextPoll
+    }
 }
 
 struct CheckItem: Identifiable, Codable, Hashable {
@@ -56,6 +140,34 @@ struct InboxStats: Decodable, Equatable {
     let analyzed: Int?
     let added: Int?
     let muted_chats: Int?
+}
+
+struct FeishuTaskSync: Equatable {
+    struct Stats: Decodable, Equatable {
+        let total, added, updated, completed, reopened, unresolved: Int
+        let pushed: Int?
+
+        var changes: String {
+            "新增 \(added) · 更新 \(updated) · 完成 \(completed) · 重开 \(reopened)" +
+                (pushed.map { " · 回写 \($0)" } ?? "")
+        }
+    }
+
+    let lastSuccess: Date?
+    let error: String?
+    let stats: Stats?
+
+    init(meta: [String: String]) {
+        lastSuccess = meta["feishu_tasks_until"].flatMap { ISO8601DateFormatter().date(from: $0) }
+        error = meta["feishu_tasks_error"].flatMap { $0.isEmpty ? nil : $0 }
+        stats = meta["feishu_tasks_stats"].flatMap {
+            try? JSONDecoder().decode(Stats.self, from: Data($0.utf8))
+        }
+    }
+
+    var needsAttention: Bool {
+        lastSuccess == nil || error != nil || (stats?.unresolved ?? 0) > 0
+    }
 }
 
 struct InboxRule: Identifiable, Equatable {
@@ -132,12 +244,16 @@ final class DB {
         sqlite3_busy_timeout(db, 1000)
         if readOnly { return }
         let version = try run("PRAGMA user_version").first?.first
-        if version == "1" { return }
-        guard version == "0" else { throw Failure("任务库来自较新的版本，请更新工作看板") }
+        if version == "1", try hasSyncTables() { return }
+        guard version == "0" || version == "1" else { throw Failure("任务库来自较新的版本，请更新工作看板") }
         try run("BEGIN IMMEDIATE")
         do {
-            try createSchema()
-            try run("PRAGMA user_version = 1")
+            if version == "0" {
+                try createSchema()
+                try run("PRAGMA user_version = 1")
+            }
+            try run("CREATE TABLE IF NOT EXISTS feishu_outbox(task INTEGER PRIMARY KEY, rev INTEGER NOT NULL, fields INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '', retry_at REAL NOT NULL DEFAULT 0, resolution TEXT NOT NULL DEFAULT '')")
+            try run("CREATE TABLE IF NOT EXISTS feishu_links(task INTEGER PRIMARY KEY, guid TEXT NOT NULL UNIQUE)")
             try run("COMMIT")
         } catch {
             _ = try? run("ROLLBACK")
@@ -194,18 +310,30 @@ final class DB {
         }
     }
 
+    private func hasSyncTables() throws -> Bool {
+        try run("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('feishu_links','feishu_outbox')").count == 2
+    }
+
     func read(_ now: Date) throws -> [Item] {
+        // DayPlanner can open a v1 database before the app has migrated it.
+        let linked = try hasSyncTables()
         let rows = try run("""
-        SELECT t.id,title,state,source,phase,due,priority,coalesce(h.v,0)
+        SELECT t.id,title,state,source,phase,due,priority,coalesce(h.v,0),
+               \(linked ? "l.guid,q.rev,q.fields,q.error,q.resolution,q.retry_at" : "NULL,NULL,NULL,NULL,NULL,NULL")
         FROM tasks t LEFT JOIN desktop_plan p ON p.task=t.id
         LEFT JOIN (SELECT task,max(id) v FROM history GROUP BY task) h ON h.task=t.id
+        \(linked ? "LEFT JOIN feishu_links l ON l.task=t.id LEFT JOIN feishu_outbox q ON q.task=t.id" : "")
         """)
         return rows.map { a in
             let p = Int(a[6]) ?? 0
             return Item(
                 id: Int(a[0])!, title: a[1], state: a[2], source: a[3],
                 phase: a[4], due: a[5], priority: p, version: Int(a[7])!,
-                plan: Plan.make(title: a[1], state: a[2], due: a[5], priority: p, now: now)
+                plan: Plan.make(title: a[1], state: a[2], due: a[5], priority: p, now: now),
+                linkedFeishuGUID: a[8].isEmpty ? nil : a[8],
+                pendingFeishu: Int(a[9]).map {
+                    FeishuOutbox(revision: $0, fields: Int(a[10]) ?? 0, error: a[11], resolution: a[12], retryAt: Double(a[13]) ?? 0)
+                }
             )
         }.sorted { ($0.plan.rank, $0.id) < ($1.plan.rank, $1.id) }
     }
@@ -249,6 +377,7 @@ final class DB {
                 id = Int(sqlite3_last_insert_rowid(db))
                 try run("INSERT INTO history(task,at,note) VALUES(?,?,?)",
                         [String(id), String(now.timeIntervalSince1970), "桌面新增 · 本人从 Codex 进行中加入待办"])
+                try enqueueFeishu(id: id, revision: sqlite3_last_insert_rowid(db), fields: 7)
             }
             try run("UPDATE codex_activity SET task=? WHERE turn=?", [String(id), live.id])
             try run("COMMIT")
@@ -421,6 +550,41 @@ final class DB {
         try run("DELETE FROM pinned_slots WHERE task=?", [String(taskID)])
     }
 
+    // Called in the transaction that wrote the task and its history entry.
+    private func enqueueFeishu(id: Int, revision: Int64, fields: Int) throws {
+        guard fields != 0,
+              try !run("SELECT 1 FROM meta WHERE k='feishu_sync_enabled' AND v='1'").isEmpty else { return }
+        try run("""
+            INSERT INTO feishu_outbox(task,rev,fields) VALUES(?,?,?)
+            ON CONFLICT(task) DO UPDATE SET rev=excluded.rev,
+                fields=feishu_outbox.fields | excluded.fields, error='',retry_at=0,resolution=''
+            """, [String(id), String(revision), String(fields)])
+    }
+
+    func resolveFeishu(_ item: Item, decision: FeishuOutbox.Decision) throws {
+        guard let pending = item.pendingFeishu, !pending.error.isEmpty,
+              pending.isConflict == (decision != .retry) else {
+            throw Failure("当前同步状态不适用此操作")
+        }
+        let id = String(item.id)
+        try run("BEGIN IMMEDIATE")
+        do {
+            try run("INSERT INTO history(task,at,note) VALUES(?,?,?)",
+                    [id, String(Date().timeIntervalSince1970), "飞书任务同步 · " + decision.label])
+            let rev = sqlite3_last_insert_rowid(db)
+            try run("""
+                UPDATE feishu_outbox SET rev=?, resolution=?, retry_at=0, error=''
+                 WHERE task=? AND rev=? AND error=?
+                   AND EXISTS (SELECT 1 FROM meta WHERE k='feishu_sync_enabled' AND v='1')
+                """, [String(rev), decision.rawValue, id, String(pending.revision), pending.error])
+            guard sqlite3_changes(db) == 1 else { throw Failure("同步状态已变更，请刷新后重试") }
+            try run("COMMIT")
+        } catch {
+            _ = try? run("ROLLBACK")
+            throw error
+        }
+    }
+
     func save(_ item: Item?, title: String, state: String, due: String, priority: Int, note: String) throws {
         _ = try saveAndReturnID(item, title: title, state: state, due: due, priority: priority, note: note)
     }
@@ -433,6 +597,7 @@ final class DB {
         try run("BEGIN IMMEDIATE")
         do {
             let taskID: Int
+            var fields = 0
             var entry = "桌面新增"
             if let t = item {
                 taskID = t.id
@@ -445,18 +610,32 @@ final class DB {
                     throw Failure("请先在飞书撤销当前委托")
                 }
                 entry = "桌面更新"
-                if !trimmed.isEmpty && trimmed != t.title {
+                if title != t.title && !trimmed.isEmpty && trimmed != t.title && trimmed.count <= 140 {
                     try run("UPDATE tasks SET title=? WHERE id=?", [trimmed, id])
+                    fields |= 1
                 }
+                if due != t.due { fields |= 2 }
                 if state != t.state {
                     try run("UPDATE tasks SET state=? WHERE id=?", [state, id])
                     entry += " · " + state
+                    if t.state == "已完成" || state == "已完成" { fields |= 4 }
+                }
+                // Ignoring and merging are local. Undoing an acceptance before
+                // the first upload must also cancel the unsent create.
+                if state == "已忽略" || (!t.isFeishuTask && ["待确认", "待确认授权"].contains(state)) {
+                    try run("DELETE FROM feishu_outbox WHERE task=?", [id])
+                    fields = 0
+                } else if t.state == "已忽略" {
+                    fields = 0
+                } else if t.plan.lane == 2 && !t.isFeishuTask {
+                    fields = ["待办", "进行中", "等回执", "等待回执", "等回复", "等待回复"].contains(state) ? 7 : 0
                 }
             } else {
                 try run("INSERT INTO tasks(origin,title,source,state) VALUES(?,?,'桌面看板',?)",
                         ["desktop-" + UUID().uuidString, trimmed, state])
                 // Subsequent plan and history inserts also change last_insert_rowid.
                 taskID = Int(sqlite3_last_insert_rowid(db))
+                if !["已忽略", "待确认", "待确认授权"].contains(state) { fields = 7 }
                 if state != "待办" { entry += " · " + state }
             }
             let id = String(taskID)
@@ -465,6 +644,7 @@ final class DB {
             if priority == 1 { entry += " · 置顶" }
             if !note.isEmpty { entry += " · " + String(note.prefix(200)) }
             try run("INSERT INTO history(task,at,note) VALUES(?,?,?)", [id, String(Date().timeIntervalSince1970), entry])
+            try enqueueFeishu(id: taskID, revision: sqlite3_last_insert_rowid(db), fields: fields)
             try run("COMMIT")
             return taskID
         } catch {
@@ -489,6 +669,7 @@ final class DB {
             let targetNote = "合并自 \(source.key)：\(cleaned)"
             try run("INSERT INTO history(task,at,note) VALUES(?,?,?)", [dstID, now, String(targetNote.prefix(200))])
             try run("UPDATE tasks SET state='已忽略' WHERE id=?", [srcID])
+            try run("DELETE FROM feishu_outbox WHERE task=?", [srcID])
             try run("INSERT INTO history(task,at,note) VALUES(?,?,?)", [srcID, now, "桌面合并 · 已并入 \(target.key)"])
             try run("COMMIT")
         } catch {
