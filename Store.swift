@@ -8,7 +8,7 @@ struct CodexActivity: Identifiable, Equatable {
     let taskID: Int?
 }
 
-struct Item: Identifiable {
+struct Item: Identifiable, Equatable {
     let id: Int, title: String, state: String, source: String, phase: String, due: String, priority: Int, version: Int
     let plan: Plan
     var linkedFeishuGUID: String? = nil
@@ -111,6 +111,58 @@ struct TaskMeta: Codable, Equatable {
 
     var doneCount: Int { checklist.filter(\.done).count }
     var isEmpty: Bool { tags.isEmpty && checklist.isEmpty && customMinutes <= 0 }
+}
+
+// Display preferences only. Never write a task, its history, or the sync queue.
+struct LaneOrder: Codable, Equatable {
+    private struct Entry: Codable, Equatable {
+        let id: Int
+        let priority: Int
+    }
+    private let entries: [Entry]
+
+    static func key(_ lane: Int) -> String { "desktop_lane_order_v1_\(lane)" }
+
+    static func read(_ meta: [String: String]) -> [Int: LaneOrder] {
+        var result: [Int: LaneOrder] = [:]
+        for lane in 0..<3 {
+            guard let raw = meta[key(lane)],
+                  let order = try? JSONDecoder().decode(Self.self, from: Data(raw.utf8)),
+                  Set(order.entries.map(\.id)).count == order.entries.count else { continue }
+            result[lane] = order
+        }
+        return result
+    }
+
+    // Tasks absent from the saved order and newly pinned cards keep their smart slots.
+    func applying(to suggested: [Item]) -> [Item] {
+        let current = Dictionary(uniqueKeysWithValues: suggested.map { ($0.id, $0) })
+        let known = entries.compactMap { entry -> Item? in
+            guard let row = current[entry.id], row.priority == entry.priority else { return nil }
+            return row
+        }
+        return Self.replacingSlots(in: suggested, with: known)
+    }
+
+    private static func replacingSlots(in full: [Item], with cards: [Item]) -> [Item] {
+        let ids = Set(cards.map(\.id))
+        var next = cards.makeIterator()
+        return full.map { ids.contains($0.id) ? (next.next() ?? $0) : $0 }
+    }
+
+    // The gap is measured in the displayed list before removing the dragged card.
+    static func moving(_ id: Int, to gap: Int, visible: [Int], full: [Item]) -> LaneOrder? {
+        guard (0...visible.count).contains(gap), let from = visible.firstIndex(of: id),
+              gap != from, gap != from + 1 else { return nil }
+        let shown = Set(visible)
+        var cards = full.filter { shown.contains($0.id) }
+        guard cards.map(\.id) == visible else { return nil }
+        let moved = cards.remove(at: from)
+        cards.insert(moved, at: gap > from ? gap - 1 : gap)
+        // With filters active, only the positions of visible cards can change.
+        let result = replacingSlots(in: full, with: cards)
+        return LaneOrder(entries: result.map { Entry(id: $0.id, priority: $0.priority) })
+    }
 }
 
 struct HistoryEntry: Identifiable, Equatable {
@@ -385,6 +437,17 @@ final class DB {
         } catch {
             _ = try? run("ROLLBACK")
             throw error
+        }
+    }
+
+    func saveLaneOrder(_ order: LaneOrder?, lane: Int) throws {
+        guard (0..<3).contains(lane) else { throw Failure("这栏不支持排序") }
+        let key = LaneOrder.key(lane)
+        if let order {
+            let data = try JSONEncoder().encode(order)
+            try run("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", [key, String(decoding: data, as: UTF8.self)])
+        } else {
+            try run("DELETE FROM meta WHERE k=?", [key])
         }
     }
 

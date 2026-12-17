@@ -270,3 +270,56 @@ let syncStatus = FeishuTaskSync(meta: [
 try check(syncStatus.lastSuccess == ISO8601DateFormatter().date(from: "2030-05-19T13:30:10Z"))
 try check(syncStatus.stats?.pushed == 2 && !syncStatus.needsAttention)
 print("Sync polling, batched outbox and failure backoff passed")
+
+func verifyLaneReordering() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".sqlite")
+    defer { try? FileManager.default.removeItem(at: url) }
+    func load(_ db: DB) throws -> [Int: LaneOrder] {
+        LaneOrder.read(Dictionary(uniqueKeysWithValues: try db.run("SELECT k,v FROM meta").map { ($0[0],$0[1]) }))
+    }
+    let initial: [Item]
+    do {
+        let db = try DB(url.path)
+        try db.run("INSERT INTO meta VALUES('other','preserve')")
+        for i in 1...6 {
+            try db.run("INSERT INTO tasks(id,origin,title,state) VALUES(?,?,?,?)",
+                       [String(i), "test-\(i)", "卡片 \(i)", i > 4 ? "等回执" : "待办"])
+        }
+        initial = try db.read(Date())
+        let first = initial.filter { $0.plan.lane == 0 }
+        let ids = first.map(\.id)
+        precondition(ids == [1,2,3,4])
+        let up = LaneOrder.moving(4, to: 0, visible: ids, full: first)!
+        precondition(up.applying(to: first).map(\.id) == [4,1,2,3])
+        let down = LaneOrder.moving(1, to: 4, visible: ids, full: first)!
+        precondition(down.applying(to: first).map(\.id) == [2,3,4,1])
+        let filtered = LaneOrder.moving(1, to: 3, visible: [1,3,4], full: first)!
+        precondition(filtered.applying(to: first).map(\.id) == [3,2,4,1])
+        for gap in [-1,0,1,5] { precondition(LaneOrder.moving(1, to: gap, visible: ids, full: first) == nil) }
+        precondition(LaneOrder.moving(4, to: 0, visible: [1,4,3], full: first) == nil)
+        precondition(LaneOrder.moving(6, to: 0, visible: ids, full: first) == nil)
+        let other = initial.filter { $0.plan.lane == 1 }
+        try db.saveLaneOrder(filtered, lane: 0)
+        try db.saveLaneOrder(LaneOrder.moving(6, to: 0, visible: [5,6], full: other), lane: 1)
+        precondition(up.applying(to: Array(first.dropFirst())).map(\.id) == [4,2,3])
+        precondition(up.applying(to: [other[0]] + first).map(\.id) == [5,4,1,2,3])
+    }
+    let reopened = try DB(url.path)
+    let stored = try load(reopened)
+    let fresh = try reopened.read(Date())
+    precondition(stored[0]?.applying(to: fresh.filter { $0.plan.lane == 0 }).map(\.id) == [3,2,4,1])
+    precondition(stored[1]?.applying(to: fresh.filter { $0.plan.lane == 1 }).map(\.id) == [6,5])
+    precondition(fresh.map(\.state) == initial.map(\.state))
+    for table in ["history","feishu_outbox","desktop_plan","pinned_slots"] {
+        let rows = try reopened.run("SELECT * FROM \(table)")
+        precondition(rows.isEmpty)
+    }
+    try reopened.saveLaneOrder(nil, lane: 0)
+    let reset = try load(reopened)
+    precondition(reset[0] == nil && reset[1] == stored[1])
+    let unrelated = try reopened.run("SELECT v FROM meta WHERE k='other'")
+    precondition(unrelated == [["preserve"]])
+    precondition(LaneOrder.read([LaneOrder.key(1): "broken"]).isEmpty)
+}
+try verifyLaneReordering()
+print("Card order: up/down, filters, stale targets, new cards, independent lanes, reopen, reset, no sync OK")

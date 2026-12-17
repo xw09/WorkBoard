@@ -4,6 +4,7 @@ import AppKit
 // MARK: - Interactive Sidebar Mascot Companion
 
 struct SidebarMascotCard: View {
+    @Environment(\.controlActiveState) private var windowState
     @EnvironmentObject var app: AppState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var companion = CompanionProfile.shared
@@ -103,7 +104,8 @@ struct SidebarMascotCard: View {
 
         HStack(spacing: 9) {
             ZStack {
-                MascotSpriteView(size: 56, animated: true)
+                MascotSpriteView(size: 56, animated: windowState != .inactive)
+                    .id(windowState != .inactive)
                     .scaleEffect(!reduceMotion && hop ? 1.16 : 1.0)
                     .offset(y: !reduceMotion && hop ? -6 : 0)
                     .shadow(color: rose.opacity(scheme == .dark ? 0.32 : 0.18), radius: 5, y: 2)

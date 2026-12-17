@@ -1,6 +1,6 @@
 import Foundation
 
-struct Plan {
+struct Plan: Equatable {
     let lane: Int
     let reason: String
     let rank: Int

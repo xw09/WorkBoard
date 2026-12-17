@@ -400,7 +400,7 @@ struct Block: Decodable, Identifiable, Hashable {
     }
 }
 
-struct Agenda: Decodable {
+struct Agenda: Decodable, Equatable {
     let slots: [Block], updated: Double, status: String
     var live: Bool { updated > 0 && Date().timeIntervalSince1970 - updated < 86400 }
     var label: String {
@@ -520,6 +520,7 @@ final class AppState: ObservableObject {
     static let shared = AppState()
 
     @Published var rows: [Item] = []
+    @Published private(set) var laneOrders: [Int: LaneOrder] = [:]
     @Published private(set) var codexActivity: [CodexActivity]?
     @Published var metaMap: [Int: TaskMeta] = [:]
     @Published var delegations: [Int: DelegationInfo] = [:]
@@ -542,7 +543,7 @@ final class AppState: ObservableObject {
     @Published var agenda: Agenda = Agenda(slots: [], updated: 0, status: "尚未读取")
     @Published var syncText: String = "正在读取任务库"
     @Published var syncWarn: Bool = false
-    @Published var now: Date = Date()
+    private(set) var now = Date()
 
     // Navigation & Filtering
     @Published var section: AppSection = .board {
@@ -625,49 +626,61 @@ final class AppState: ObservableObject {
         Floating.shared.refreshAppearance()
     }
 
+    // A poll with identical data should not invalidate the entire SwiftUI tree.
+    private func publishIfChanged<Value: Equatable>(_ field: ReferenceWritableKeyPath<AppState, Value>, _ value: Value) {
+        if self[keyPath: field] != value { self[keyPath: field] = value }
+    }
+
     func reload(fromTimer: Bool = false) {
         do {
-            now = Date()
+            // Sync and reminders need the exact time. Visible timers only show minutes.
+            let tick = Date()
+            if Int(tick.timeIntervalSince1970 / 60) != Int(now.timeIntervalSince1970 / 60) {
+                objectWillChange.send()
+            }
+            now = tick
             let db = try DB()
             let loaded = try db.read(now)
-            rows = loaded
+            publishIfChanged(\.rows, loaded)
             // Live activity is separate from task rows, metrics and scheduling.
             let activity = try? db.readCodexActivity(now)
-            if codexActivity != activity { codexActivity = activity }
-            metaMap = (try? db.readAllMeta()) ?? [:]
-            delegations = (try? db.readDelegations()) ?? [:]
-            originContexts = (try? db.readOriginContexts()) ?? [:]
-            knownTargets = (try? db.readKnownTargets()) ?? []
-            inboxRules = (try? db.readInboxRules()) ?? []
-            manuallyIgnoredIDs = (try? db.readManuallyIgnoredTaskIDs()) ?? []
-            lastActivity = (try? db.readLastActivityTimestamps()) ?? [:]
-            replyAlerts = (try? db.readReplyAlerts()) ?? [:]
-            historyIndex = (try? db.readHistorySearchIndex()) ?? [:]
-            pinnedSlots = (try? db.readPinnedSlots()) ?? []
+            publishIfChanged(\.codexActivity, activity)
+            publishIfChanged(\.metaMap, (try? db.readAllMeta()) ?? [:])
+            publishIfChanged(\.delegations, (try? db.readDelegations()) ?? [:])
+            publishIfChanged(\.originContexts, (try? db.readOriginContexts()) ?? [:])
+            publishIfChanged(\.knownTargets, (try? db.readKnownTargets()) ?? [])
+            publishIfChanged(\.inboxRules, (try? db.readInboxRules()) ?? [])
+            publishIfChanged(\.manuallyIgnoredIDs, (try? db.readManuallyIgnoredTaskIDs()) ?? [])
+            publishIfChanged(\.lastActivity, (try? db.readLastActivityTimestamps()) ?? [:])
+            publishIfChanged(\.replyAlerts, (try? db.readReplyAlerts()) ?? [:])
+            publishIfChanged(\.historyIndex, (try? db.readHistorySearchIndex()) ?? [:])
+            publishIfChanged(\.pinnedSlots, (try? db.readPinnedSlots()) ?? [])
             let weekStart = boardCalendar().date(byAdding: .day, value: -6, to: boardCalendar().startOfDay(for: now))?.timeIntervalSince1970 ?? (now.timeIntervalSince1970 - 604800)
-            weeklyCompletedMap = (try? db.readCompletedSince(weekStart)) ?? [:]
-            todayCompleted = (try? db.readTodayCompletedCount(now: now)) ?? 0
+            publishIfChanged(\.weeklyCompletedMap, (try? db.readCompletedSince(weekStart)) ?? [:])
+            publishIfChanged(\.todayCompleted, (try? db.readTodayCompletedCount(now: now)) ?? 0)
             let meta = Dictionary(uniqueKeysWithValues: try db.run("SELECT k,v FROM meta").map { ($0[0], $0[1]) })
-            agenda = Agenda.read(fallbackItems: loaded, now: now, snapshot: meta["calendar_snapshot"], pinned: fixedSlots)
+            let savedOrders = LaneOrder.read(meta)
+            publishIfChanged(\.laneOrders, savedOrders)
+            publishIfChanged(\.agenda, Agenda.read(fallbackItems: loaded, now: now, snapshot: meta["calendar_snapshot"], pinned: fixedSlots))
             let last = max(Double(meta["tasks_imported_at"] ?? "") ?? 0, agenda.updated)
-            feishuSyncEnabled = meta["feishu_sync_enabled"] == "1"
-            feishuTaskSync = FeishuTaskSync(meta: meta)
+            publishIfChanged(\.feishuSyncEnabled, meta["feishu_sync_enabled"] == "1")
+            publishIfChanged(\.feishuTaskSync, FeishuTaskSync(meta: meta))
             if feishuSyncEnabled {
-                syncWarn = feishuTaskSync.needsAttention || feishuErrorCount > 0 || feishuFailure != nil
+                publishIfChanged(\.syncWarn, feishuTaskSync.needsAttention || feishuErrorCount > 0 || feishuFailure != nil)
                 let label = feishuTaskSync.error != nil || feishuFailure != nil ? "同步异常 · " : "双向同步 "
-                syncText = label + (feishuTaskSync.lastSuccess.map { fmt($0, "MM/dd HH:mm") } ?? "等待首次同步")
+                publishIfChanged(\.syncText, label + (feishuTaskSync.lastSuccess.map { fmt($0, "MM/dd HH:mm") } ?? "等待首次同步"))
                 if fromTimer && !isSyncingFeishu && schedule.shouldSync(now: now.timeIntervalSince1970, pending: rows.compactMap(\.pendingFeishu)) {
                     runFeishu(.sync, automatic: true)
                 }
             } else {
-                syncWarn = false
-                syncText = last > 0 ? "最近导入 " + fmt(Date(timeIntervalSince1970: last), "MM/dd HH:mm") : "本机模式 · 自动保存"
+                publishIfChanged(\.syncWarn, false)
+                publishIfChanged(\.syncText, last > 0 ? "最近导入 " + fmt(Date(timeIntervalSince1970: last), "MM/dd HH:mm") : "本机模式 · 自动保存")
             }
             SystemNotificationManager.shared.evaluate(app: self)
         } catch {
-            codexActivity = nil
-            syncWarn = true
-            syncText = error.localizedDescription + " · 重试中"
+            publishIfChanged(\.codexActivity, nil)
+            publishIfChanged(\.syncWarn, true)
+            publishIfChanged(\.syncText, error.localizedDescription + " · 重试中")
         }
     }
 
@@ -699,7 +712,7 @@ final class AppState: ObservableObject {
     // Completion can put a task into the archive before the write reaches Feishu.
     var pendingFeishuTasks: [Item] { rows.filter { $0.pendingFeishu != nil } }
     var feishuErrorCount: Int { pendingFeishuTasks.filter { $0.pendingFeishu?.error.isEmpty == false }.count }
-    var nextStepFocus: [Item] { Array(rows.filter { $0.plan.lane == 0 }.prefix(3)) }
+    var nextStepFocus: [Item] { Array(orderedLane(0).prefix(3)) }
     var completionRate: Double {
         guard !rows.isEmpty else { return 0 }
         let completed = rows.filter { $0.state == "已完成" }.count
@@ -975,19 +988,45 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func orderedLane(_ lane: Int) -> [Item] {
+        let suggested = rows.filter { $0.plan.lane == lane }
+        return laneOrders[lane]?.applying(to: suggested) ?? suggested
+    }
+
+    // The task-list picker and calendar keep their own sorting rules.
+    func boardCards(in lane: Int) -> [Item] {
+        filteredLane(orderedLane(lane), lane: lane)
+    }
+
     func items(inLane lane: Int) -> [Item] {
-        let base = rows.filter { $0.plan.lane == lane && matchesFilter($0) }
-        if lane == 2 {
-            let narrowed: [Item]
-            switch confirmSubFilter {
-            case .all: narrowed = base
-            case .action: narrowed = base.filter { ParsedTitle.parse($0.title).kind == .action }
-            case .reply: narrowed = base.filter { ParsedTitle.parse($0.title).kind == .reply }
-            case .read: narrowed = base.filter { ParsedTitle.parse($0.title).kind == .read }
-            }
-            return sorted(narrowed)
+        sorted(filteredLane(rows.filter { $0.plan.lane == lane }, lane: lane))
+    }
+
+    private func filteredLane(_ cards: [Item], lane: Int) -> [Item] {
+        let base = cards.filter { matchesFilter($0) }
+        guard lane == 2 else { return base }
+        switch confirmSubFilter {
+        case .all: return base
+        case .action: return base.filter { ParsedTitle.parse($0.title).kind == .action }
+        case .reply: return base.filter { ParsedTitle.parse($0.title).kind == .reply }
+        case .read: return base.filter { ParsedTitle.parse($0.title).kind == .read }
         }
-        return sorted(base)
+    }
+
+    func moveCard(_ id: Int, in lane: Int, to gap: Int, visible: [Int]) {
+        guard boardCards(in: lane).map(\.id) == visible,
+              let order = LaneOrder.moving(id, to: gap, visible: visible, full: orderedLane(lane)) else { return }
+        setLaneOrder(order, lane: lane)
+    }
+
+    func setLaneOrder(_ order: LaneOrder?, lane: Int) {
+        do {
+            try DB().saveLaneOrder(order, lane: lane)
+            withAnimation(.snappy(duration: 0.2)) { laneOrders[lane] = order }
+            if order == nil { showToast("「\(LaneInfo.names[lane])」已恢复建议顺序") }
+        } catch {
+            showToast("栏内排序未保存，请重试", isError: true)
+        }
     }
 
     func batchTransition(_ targets: [Item], to newState: String, note: String = "批量分拣") {

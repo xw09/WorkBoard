@@ -1,11 +1,120 @@
 import SwiftUI
 import AppKit
 
+private enum BoardZone: Hashable {
+    case lane(Int), viewport(Int), card(Int)
+}
+
+// Geometry is an input for the next pointer event. Measuring a resting board
+// must not publish state back to the same view that just laid it out.
+private final class CardFrameCache {
+    var latest: [BoardZone: CGRect] = [:]
+}
+
+private struct BoardFrames: PreferenceKey {
+    static let defaultValue: [BoardZone: CGRect] = [:]
+    static func reduce(value: inout [BoardZone: CGRect], nextValue: () -> [BoardZone: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private extension View {
+    func measureZone(_ key: BoardZone) -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: BoardFrames.self,
+                                       value: [key: proxy.frame(in: .named("kanban-board")).integral])
+            }
+        }
+    }
+}
+
+private struct CardDrag {
+    let id: Int
+    let lane: Int
+    var point: CGPoint
+}
+
+private struct CardTarget {
+    let lane: Int
+    let anchor: Int?
+    let below: Bool
+}
+
 // MARK: - Kanban Workspace
 
 struct KanbanView: View {
     @EnvironmentObject var app: AppState
-    @State private var targetedLane: Int? = nil
+    @State private var frameCache = CardFrameCache()
+    @State private var scrollingFrames: [BoardZone: CGRect]?
+    private var frames: [BoardZone: CGRect] { scrollingFrames ?? frameCache.latest }
+    @GestureState private var drag: CardDrag?
+
+    private func start(at point: CGPoint) -> CardDrag? {
+        for lane in 0..<3 where frames[.viewport(lane)]?.contains(point) == true {
+            if let item = app.boardCards(in: lane).first(where: { frames[.card($0.id)]?.contains(point) == true }) {
+                return CardDrag(id: item.id, lane: lane, point: point)
+            }
+        }
+        return nil
+    }
+
+    private func target(for moving: CardDrag?, at point: CGPoint) -> CardTarget? {
+        guard let moving, let lane = (0..<3).first(where: { frames[.lane($0)]?.contains(point) == true }) else {
+            return nil
+        }
+        guard lane == moving.lane else { return CardTarget(lane: lane, anchor: nil, below: false) }
+        var last: Int?
+        for item in app.boardCards(in: lane) {
+            guard let frame = frames[.card(item.id)] else { continue }
+            if point.y < frame.midY { return CardTarget(lane: lane, anchor: item.id, below: false) }
+            last = item.id
+        }
+        return CardTarget(lane: lane, anchor: last, below: true)
+    }
+
+    private var moveGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("kanban-board"))
+            .updating($drag) { value, state, _ in
+                if state == nil { state = start(at: value.startLocation) }
+                state?.point = value.location
+            }
+            .onEnded { value in
+                guard let source = drag ?? start(at: value.startLocation),
+                      let dest = target(for: source, at: value.location),
+                      let item = app.rows.first(where: { $0.id == source.id }),
+                      item.plan.lane == source.lane else { return }
+                if dest.lane != source.lane {
+                    app.transition(item, to: LaneInfo.defaultDropState[dest.lane])
+                } else {
+                    let ids = app.boardCards(in: dest.lane).map(\.id)
+                    guard let anchor = dest.anchor, let index = ids.firstIndex(of: anchor) else { return }
+                    app.moveCard(item.id, in: dest.lane, to: index + (dest.below ? 1 : 0), visible: ids)
+                }
+            }
+    }
+
+    @ViewBuilder private var dragPreview: some View {
+        if let drag, let item = app.rows.first(where: { $0.id == drag.id }) {
+            let dest = target(for: drag, at: drag.point)
+            let lane = dest?.lane ?? drag.lane
+            let tint = LaneInfo.color(for: lane, accent: app.accentColor)
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.and.down")
+                Text(item.key).fontWeight(.semibold)
+                Text(lane == drag.lane ? ParsedTitle.parse(item.title).body : "移到「\(LaneInfo.names[lane])」")
+                    .lineLimit(1)
+            }
+            .font(.callout)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(tint, in: Capsule())
+            .shadow(color: .black.opacity(0.16), radius: 5, y: 3)
+            .frame(maxWidth: 235)
+            .position(x: drag.point.x, y: drag.point.y - 26)
+            .allowsHitTesting(false)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -22,29 +131,29 @@ struct KanbanView: View {
                 ForEach(0..<3, id: \.self) { laneIdx in
                     KanbanColumn(
                         laneIndex: laneIdx,
-                        items: app.items(inLane: laneIdx),
-                        isTargeted: targetedLane == laneIdx,
-                        onDropTask: { taskID in
-                            handleDrop(taskID: taskID, toLane: laneIdx)
-                        },
-                        onTargetChange: { targeted in
-                            targetedLane = targeted ? laneIdx : (targetedLane == laneIdx ? nil : targetedLane)
-                        }
+                        items: app.boardCards(in: laneIdx),
+                        drag: drag,
+                        target: target(for: drag, at: drag?.point ?? .zero),
+                        frames: drag == nil ? [:] : frames
                     )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .coordinateSpace(name: "kanban-board")
+            .onPreferenceChange(BoardFrames.self) { next in
+                frameCache.latest = next
+                // Only edge scrolling with a stationary pointer needs a new preview.
+                if drag != nil, scrollingFrames != next { scrollingFrames = next }
+            }
+            .onChange(of: drag?.id) {
+                if drag == nil, scrollingFrames != nil { scrollingFrames = nil }
+            }
+            .simultaneousGesture(moveGesture)
+            .overlay { dragPreview }
         }
         .padding(.horizontal, 18)
         .padding(.top, 10)
         .padding(.bottom, 14)
-    }
-
-    private func handleDrop(taskID: Int, toLane: Int) {
-        guard let item = app.rows.first(where: { $0.id == taskID }) else { return }
-        guard item.plan.lane != toLane else { return }
-        let targetState = LaneInfo.defaultDropState[toLane]
-        app.transition(item, to: targetState)
     }
 }
 
@@ -264,14 +373,45 @@ struct ActiveFilterBar: View {
 
 // MARK: - Kanban Column
 
-struct KanbanColumn: View {
+private struct KanbanColumn: View {
     @EnvironmentObject var app: AppState
     @Environment(\.colorScheme) var scheme
     let laneIndex: Int
     let items: [Item]
-    let isTargeted: Bool
-    let onDropTask: (Int) -> Void
-    let onTargetChange: (Bool) -> Void
+    let drag: CardDrag?
+    let target: CardTarget?
+    let frames: [BoardZone: CGRect]
+
+    private var isTargeted: Bool { target?.lane == laneIndex }
+
+    // Move one row at a time if the pointer rests against a scrolling edge.
+    private var edgeCard: Int? {
+        guard isTargeted, let drag, drag.lane == laneIndex,
+              let view = frames[.viewport(laneIndex)] else { return nil }
+        let visible = items.indices.filter { frames[.card(items[$0].id)]?.intersects(view) == true }
+        if drag.point.y < view.minY + 18, let top = visible.first, top > 0 {
+            return items[top - 1].id
+        }
+        if drag.point.y > view.maxY - 18, let bottom = visible.last, bottom + 1 < items.count {
+            return items[bottom + 1].id
+        }
+        return nil
+    }
+
+    private func card(_ item: Item, tint: Color) -> some View {
+        TaskCard(item: item, laneIndex: laneIndex)
+            .opacity(drag?.id == item.id ? 0.45 : 1)
+            .measureZone(.card(item.id))
+            .overlay(alignment: target?.below == true ? .bottom : .top) {
+                if let spot = target, spot.lane == laneIndex, spot.anchor == item.id {
+                    Capsule()
+                        .fill(tint)
+                        .frame(height: 3)
+                        .offset(y: spot.below ? 4 : -4)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
 
     private var allConfirmInLane: [Item] {
         app.rows.filter { $0.plan.lane == 2 && app.matchesFilter($0) }
@@ -294,6 +434,17 @@ struct KanbanColumn: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(tint.opacity(scheme == .dark ? 0.22 : 0.13), in: Capsule())
+
+                if app.laneOrders[laneIndex] != nil {
+                    Button { app.setLaneOrder(nil, lane: laneIndex) } label: {
+                        Image(systemName: "arrow.uturn.backward.circle")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(tint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("恢复本栏建议顺序")
+                    .help("本栏已手动排序，点击恢复建议顺序")
+                }
 
                 Spacer()
 
@@ -406,26 +557,37 @@ struct KanbanColumn: View {
             }
 
             // Cards List
-            ScrollView {
-                LazyVStack(spacing: 9) {
-                    ForEach(items) { item in
-                        TaskCard(item: item, laneIndex: laneIndex)
-                    }
-                    if items.isEmpty {
-                        VStack(spacing: 6) {
-                            Image(systemName: isTargeted ? "arrow.down.circle.fill" : "tray")
-                                .font(.system(size: 20))
-                                .foregroundStyle(isTargeted ? tint : .secondary.opacity(0.45))
-                            Text(isTargeted ? "松开以移入「\(LaneInfo.names[laneIndex])」" : (app.search.isEmpty ? "暂无任务" : "没有匹配项"))
-                                .font(.caption)
-                                .foregroundStyle(isTargeted ? tint : .secondary)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    // Use actual card heights, avoiding repeated lazy size estimation
+                    // when a label wraps or the inspector changes the column width.
+                    VStack(spacing: 9) {
+                        ForEach(items) { item in
+                            card(item, tint: tint)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 36)
+                        if items.isEmpty {
+                            VStack(spacing: 6) {
+                                Image(systemName: isTargeted ? "arrow.down.circle.fill" : "tray")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(isTargeted ? tint : .secondary.opacity(0.45))
+                                Text(isTargeted ? "松开以移入「\(LaneInfo.names[laneIndex])」" : (app.search.isEmpty ? "暂无任务" : "没有匹配项"))
+                                    .font(.caption)
+                                    .foregroundStyle(isTargeted ? tint : .secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 36)
+                        }
                     }
+                    .padding(.horizontal, 2)
+                    .padding(.top, 5)
+                    .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 2)
-                .padding(.bottom, 8)
+                .measureZone(.viewport(laneIndex))
+                .task(id: edgeCard) {
+                    guard let id = edgeCard else { return }
+                    do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+                    proxy.scrollTo(id)
+                }
             }
         }
         .padding(11)
@@ -454,15 +616,7 @@ struct KanbanColumn: View {
                 )
                 .allowsHitTesting(false)
         )
-        .dropDestination(for: String.self) { dropped, _ in
-            guard let first = dropped.first, let id = Int(first) else { return false }
-            onDropTask(id)
-            return true
-        } isTargeted: { targeted in
-            withAnimation(.easeInOut(duration: 0.15)) {
-                onTargetChange(targeted)
-            }
-        }
+        .measureZone(.lane(laneIndex))
     }
 
     private func confirmPill(_ sub: ConfirmSubFilter, count: Int, color: Color) -> some View {
@@ -508,6 +662,11 @@ struct TaskCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 // Top Meta Row
                 HStack(spacing: 5) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(hovered ? tint : Color.secondary.opacity(0.48))
+                        .help("上下拖动调整顺序，拖到其他栏更改状态")
+                        .accessibilityHidden(true)
                     Text(item.key)
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(tint)
@@ -705,7 +864,6 @@ struct TaskCard: View {
         }
         .buttonStyle(.plain)
         .onHover { h in withAnimation(.easeInOut(duration: 0.13)) { hovered = h } }
-        .draggable(String(item.id))
         .contextMenu { taskContextMenu }
     }
 
@@ -822,6 +980,22 @@ struct TaskCard: View {
         Button { app.select(item) } label: { Label("查看 / 编辑详情", systemImage: "sidebar.right") }
         if laneIndex == 1 && item.state != "进行中" {
             Button { app.startNudge(for: item) } label: { Label("生成催办草稿", systemImage: "bell.badge") }
+        }
+        let ids = app.boardCards(in: laneIndex).map(\.id)
+        if let index = ids.firstIndex(of: item.id) {
+            Menu("栏内排序") {
+                Button("移到最前") { app.moveCard(item.id, in: laneIndex, to: 0, visible: ids) }
+                    .disabled(index == 0)
+                Button("上移一位") { app.moveCard(item.id, in: laneIndex, to: index - 1, visible: ids) }
+                    .disabled(index == 0)
+                Button("下移一位") { app.moveCard(item.id, in: laneIndex, to: index + 2, visible: ids) }
+                    .disabled(index == ids.count - 1)
+                Button("移到最后") { app.moveCard(item.id, in: laneIndex, to: ids.count, visible: ids) }
+                    .disabled(index == ids.count - 1)
+                Divider()
+                Button("恢复本栏建议顺序") { app.setLaneOrder(nil, lane: laneIndex) }
+                    .disabled(app.laneOrders[laneIndex] == nil)
+            }
         }
         Button { app.togglePin(item) } label: {
             Label(item.priority == 1 ? "取消置顶" : "置顶优先", systemImage: item.priority == 1 ? "pin.slash" : "pin")
