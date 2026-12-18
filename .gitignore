@@ -10,6 +10,12 @@
 !/feishu_sync_test.py
 !/task_codex.py
 !/task_codex_test.py
+!/chat_inbox.py
+!/chat_inbox_test.py
+!/chat_source.py
+!/chat_source_test.py
+!/chat_ai.py
+!/chat_ai_test.py
 !/WorkBoard.png
 !/README.md
 !/LICENSE

@@ -23,8 +23,8 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>WorkBoard</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>CFBundleShortVersionString</key><string>1.2.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.3.0</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -32,10 +32,10 @@ PLIST
 echo 'Building WorkBoard…'
 xcrun swiftc -module-cache-path "$cache" -swift-version 5 \
     Store.swift Plan.swift Timeline.swift Theme.swift CompanionArt.swift CompanionProfile.swift \
-    CompanionSettings.swift MascotView.swift SystemBridge.swift TriageView.swift \
+    CompanionSettings.swift MascotView.swift ChatInbox.swift SystemBridge.swift TriageView.swift \
     CommandAndDigestViews.swift KanbanView.swift ScheduleAndListViews.swift InspectorView.swift \
     Float.swift TaskCodexPanel.swift Board.swift -o "$app/MacOS/WorkBoard"
-install -m 644 task_codex.py feishu_import.py feishu_sync.py "$app/Resources"
+install -m 644 task_codex.py feishu_import.py feishu_sync.py chat_inbox.py chat_ai.py chat_source.py "$app/Resources"
 xcrun swift -module-cache-path "$cache" Icon.swift "$app/Resources/Board.icns"
 codesign --force -s - "$bundle"
 codesign --verify --strict "$bundle"

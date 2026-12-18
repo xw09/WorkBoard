@@ -104,6 +104,11 @@ struct CommandPaletteSheet: View {
                 if app.feishuSyncEnabled { app.runFeishu(.sync) }
                 else { app.showFilterSheet = true }
             }),
+            (app.chatInbox.enabled ? "立即检查飞书聊天" : "设置飞书聊天识别", "bubble.left.and.bubble.right", .teal, "聊天待办", {
+                dismiss()
+                if app.chatInbox.enabled { app.runChatInbox(.scan) }
+                else { app.showFilterSheet = true }
+            }),
             ("看板设置与通知", "line.3.horizontal.decrease.circle.fill", .orange, "⌘,", { dismiss(); app.showFilterSheet = true }),
             ("生成今日简报 / 本周复盘（Markdown）", "doc.text.fill", .indigo, "⌘⇧D", { dismiss(); app.showDigestSheet = true }),
             ("切换桌宠悬浮模式", "sparkles", Color(red: 0.94, green: 0.45, blue: 0.58), "桌宠", { dismiss(); Floating.shared.showPetMode() }),
@@ -409,6 +414,8 @@ struct InboxFeedbackSheet: View {
 
     private var feishuControls: some View {
         VStack(alignment: .leading, spacing: 10) {
+            ChatInboxPanel()
+            Divider()
             HStack {
                 Label("飞书任务", systemImage: "checklist").font(.headline)
                 Spacer()
@@ -450,7 +457,8 @@ struct InboxFeedbackSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("看板设置", systemImage: "slider.horizontal.3").font(.title2.bold())
-            Toggle("会议和固定任务开始前 5 分钟提醒", isOn: $app.notificationsEnabled)
+            Toggle("会议和固定任务提前 5 分钟提醒，同时通知新待确认任务与跟进", isOn: $app.notificationsEnabled)
+                .help("系统通知可能显示任务标题和跟进摘要。新待确认任务仅提醒需要处理、需要回复两类。")
                 .onChange(of: app.notificationsEnabled) {
                     if app.notificationsEnabled { SystemNotificationManager.shared.start() }
                 }
@@ -460,7 +468,7 @@ struct InboxFeedbackSheet: View {
             ScrollView {
                 feishuControls.padding(.trailing, 6)
             }
-            .frame(height: app.feishuSyncEnabled ? 328 : 240)
+            .frame(height: app.importMessage.isEmpty ? 318 : 276)
             if !app.importMessage.isEmpty {
                 Text(app.importMessage).font(.callout).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)

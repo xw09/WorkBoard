@@ -1061,7 +1061,7 @@ struct TaskCard: View {
                     Button(role: .destructive) {
                         app.muteSourceChat(for: item)
                     } label: {
-                        Label("忽略并屏蔽此来源群（非@不提醒）", systemImage: "bell.slash")
+                        Label("忽略并屏蔽此会话（仅保留 @我）", systemImage: "bell.slash")
                     }
                 }
             case .localPath(let url, _):

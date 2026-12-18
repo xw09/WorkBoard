@@ -45,3 +45,6 @@ echo "DayPlanner read-only checks passed"
 /usr/bin/python3 -I -B task_codex_test.py
 /usr/bin/python3 -I -B feishu_import_test.py
 /usr/bin/python3 -I -B feishu_sync_test.py
+/usr/bin/python3 -I -B chat_source_test.py
+/usr/bin/python3 -I -B chat_ai_test.py
+/usr/bin/python3 -I -B chat_inbox_test.py

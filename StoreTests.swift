@@ -323,3 +323,22 @@ func verifyLaneReordering() throws {
 }
 try verifyLaneReordering()
 print("Card order: up/down, filters, stale targets, new cards, independent lanes, reopen, reset, no sync OK")
+
+// A follow-up is evidence for the user, not an automatic completion.
+func verifyChatFollowUp() throws {
+    let db = try DB(DB.directory.appendingPathComponent("conversation.sqlite").path)
+    try db.run("INSERT INTO meta VALUES('feishu_sync_enabled','1')")
+    try db.run("INSERT INTO tasks(id,origin,title,state) VALUES(1,'chat/mock','需要处理 · 核对清单','待确认')")
+    let stamp = Date().timeIntervalSince1970
+    try db.run("INSERT INTO history(task,at,note) VALUES(1,?,'飞书跟进 · 完成待核实 · 材料已完成')", [String(stamp)])
+    try db.run("INSERT INTO task_reply_alerts(task,at,sender,preview) VALUES(1,?,'对方','请核对交付')", [String(stamp)])
+    try check(db.readTodayCompletedCount() == 0)
+    try check(db.readCompletedSince(stamp-10).isEmpty)
+    try check(db.readReplyAlerts()[1]?.seen == false)
+    try check(db.run("SELECT task FROM feishu_outbox").isEmpty)
+    guard let card = try db.read(Date()).first else { fatalError("missing chat task") }
+    try db.save(card, title: card.title, state: "待办", due: "", priority: 0, note: "")
+    try check(db.run("SELECT task FROM feishu_outbox") == [["1"]])
+}
+try verifyChatFollowUp()
+print("Chat follow-ups and explicit task acceptance OK")

@@ -192,6 +192,7 @@ struct InboxStats: Decodable, Equatable {
     let analyzed: Int?
     let added: Int?
     let muted_chats: Int?
+    let followed: Int?
 }
 
 struct FeishuTaskSync: Equatable {
@@ -508,7 +509,7 @@ final class DB {
         cal.timeZone = .autoupdatingCurrent
         let startOfDay = cal.startOfDay(for: now).timeIntervalSince1970
         let rows = try run(
-            "SELECT count(DISTINCT task) FROM history WHERE at >= ? AND (note LIKE '%已完成%' OR note LIKE '%本人完成%')",
+            "SELECT count(DISTINCT task) FROM history WHERE at >= ? AND note NOT LIKE '飞书跟进 · %' AND (note LIKE '%已完成%' OR note LIKE '%本人完成%')",
             [String(startOfDay)]
         )
         return Int(rows.first?.first ?? "0") ?? 0
@@ -584,7 +585,7 @@ final class DB {
 
     func readCompletedSince(_ sinceTS: Double) throws -> [Int: Double] {
         let rows = try run(
-            "SELECT task, max(at) FROM history WHERE at >= ? AND (note LIKE '%已完成%' OR note LIKE '%本人完成%') GROUP BY task",
+            "SELECT task, max(at) FROM history WHERE at >= ? AND note NOT LIKE '飞书跟进 · %' AND (note LIKE '%已完成%' OR note LIKE '%本人完成%') GROUP BY task",
             [String(sinceTS)]
         )
         var out = [Int: Double]()

@@ -469,6 +469,7 @@ enum SmartFilter: Hashable {
     case pinned
     case urgent
     case feishuTasks
+    case chatInbox
     case delegated
     case tag(String)
     case person(String)
@@ -480,6 +481,7 @@ enum SmartFilter: Hashable {
         case .pinned: return "置顶优先"
         case .urgent: return "临期 / 逾期"
         case .feishuTasks: return "飞书任务"
+        case .chatInbox: return "聊天待办"
         case .delegated: return "飞书跟进中"
         case .tag(let t): return "#\(t)"
         case .person(let p): return "@\(p)"
@@ -526,7 +528,12 @@ final class AppState: ObservableObject {
     @Published var delegations: [Int: DelegationInfo] = [:]
     @Published var originContexts: [Int: TaskOriginContext] = [:]
     @Published var knownTargets: [KnownTarget] = []
-    @Published var inboxStats: InboxStats? = nil
+    @Published private(set) var chatInbox = ChatInboxSettings(meta: [:])
+    @Published private(set) var scanningChats = false
+    @Published private(set) var changingChatSettings = false
+    @Published private var chatBridgeError: String?
+    private var nextChatScan = Date.distantPast
+    var chatError: String? { chatBridgeError ?? (chatInbox.enabled ? chatInbox.error : nil) }
     @Published var inboxRules: [InboxRule] = []
     @Published var manuallyIgnoredIDs: Set<Int> = []
     @Published var lastActivity: [Int: Double] = [:]
@@ -659,6 +666,10 @@ final class AppState: ObservableObject {
             publishIfChanged(\.weeklyCompletedMap, (try? db.readCompletedSince(weekStart)) ?? [:])
             publishIfChanged(\.todayCompleted, (try? db.readTodayCompletedCount(now: now)) ?? 0)
             let meta = Dictionary(uniqueKeysWithValues: try db.run("SELECT k,v FROM meta").map { ($0[0], $0[1]) })
+            publishIfChanged(\.chatInbox, ChatInboxSettings(meta: meta))
+            if fromTimer && chatInbox.enabled && now >= nextChatScan {
+                runChatInbox(.scan)
+            }
             let savedOrders = LaneOrder.read(meta)
             publishIfChanged(\.laneOrders, savedOrders)
             publishIfChanged(\.agenda, Agenda.read(fallbackItems: loaded, now: now, snapshot: meta["calendar_snapshot"], pinned: fixedSlots))
@@ -709,6 +720,7 @@ final class AppState: ObservableObject {
     }
     var delegatedCount: Int { activeItems.filter { !$0.phase.isEmpty }.count }
     var feishuTaskCount: Int { rows.filter(\.inFeishuFilter).count }
+    var chatTaskCount: Int { activeItems.filter { originContexts[$0.id] != nil }.count }
     // Completion can put a task into the archive before the write reaches Feishu.
     var pendingFeishuTasks: [Item] { rows.filter { $0.pendingFeishu != nil } }
     var feishuErrorCount: Int { pendingFeishuTasks.filter { $0.pendingFeishu?.error.isEmpty == false }.count }
@@ -759,6 +771,7 @@ final class AppState: ObservableObject {
             if let d = dueDateDaysOffset(item.due, now: now), d <= 2 { return true }
             return item.plan.reason.contains("逾期") || item.plan.reason.contains("今天") || item.plan.reason.contains("明天")
         case .feishuTasks: return item.inFeishuFilter
+        case .chatInbox: return item.plan.lane != 3 && originContexts[item.id] != nil
         case .delegated: return !item.phase.isEmpty
         case .tag(let tag): return meta(for: item.id).tags.contains(tag)
         case .person(let person): return collaboratorName(for: item) == person
@@ -780,7 +793,7 @@ final class AppState: ObservableObject {
     }
 
     func unseenReplyAlert(for item: Item) -> ReplyAlert? {
-        guard item.plan.lane == 1, let alert = replyAlerts[item.id], !alert.seen else { return nil }
+        guard item.plan.lane != 3, let alert = replyAlerts[item.id], !alert.seen else { return nil }
         return alert
     }
 
@@ -802,8 +815,8 @@ final class AppState: ObservableObject {
 
     func collaboratorName(for item: Item) -> String? {
         if let ctx = originContexts[item.id] {
-            if !ctx.senderName.isEmpty && ctx.senderName != "我发起" { return ctx.senderName }
-            if ctx.chatType == "p2p" && !ctx.chatName.isEmpty { return ctx.chatName }
+            if !ctx.senderName.isEmpty && !["本人", "我发起"].contains(ctx.senderName) { return ctx.senderName }
+            if ctx.chatType == "p2p" && !ctx.chatName.isEmpty && ctx.chatName != "私聊" { return ctx.chatName }
         }
         if let sender = ParsedTitle.parse(item.title).sender,
            !sender.isEmpty, sender != "我发起", sender != "私聊", sender != "群消息", sender != "自定义机器人" {
@@ -1148,10 +1161,11 @@ final class AppState: ObservableObject {
     func originSummary(for item: Item) -> String? {
         if let ctx = originContexts[item.id] {
             if ctx.chatType == "p2p" {
-                let who = !ctx.senderName.isEmpty ? ctx.senderName : ctx.chatName
-                if !who.isEmpty { return "来自私聊 · \(who)" }
+                let who = collaboratorName(for: item)
+                let label = who.map { "来自私聊 · \($0)" } ?? "来自私聊"
+                return ctx.senderName == "本人" ? label + "（我发起）" : label
             } else if ctx.chatType == "group" {
-                let grp = !ctx.chatName.isEmpty ? ctx.chatName : displayName(for: ctx.chatID)
+                let grp = sourceGroupChat(for: item)?.name ?? ""
                 if !ctx.senderName.isEmpty { return "来自群聊 · \(grp)（\(ctx.senderName)）" }
                 if !grp.isEmpty { return "来自群聊 · \(grp)" }
             } else if !ctx.senderName.isEmpty {
@@ -1173,7 +1187,7 @@ final class AppState: ObservableObject {
         let allowSet = Set(inboxRules.filter { $0.kind == "allow_chat" }.map(\.value))
         var stats = [String: (ign: Int, acc: Int, sample: String)]()
         for item in rows {
-            guard let cid = extractFeishuChatID(item.source) else { continue }
+            guard let cid = originContexts[item.id]?.chatID, !cid.isEmpty else { continue }
             var cur = stats[cid] ?? (0, 0, "")
             if item.state == "已忽略" && manuallyIgnoredIDs.contains(item.id) {
                 cur.ign += 1
@@ -1215,26 +1229,26 @@ final class AppState: ObservableObject {
 
     func muteSourceChat(for item: Item) {
         guard let cid = extractFeishuChatID(item.source) else {
-            showToast("该任务无关联飞书群聊 ID", isError: true)
+            showToast("该任务没有关联飞书会话", isError: true)
             return
         }
-        let parsed = ParsedTitle.parse(item.title)
-        let label = parsed.sender.map { "\($0) · \(parsed.body.prefix(16))" } ?? String(parsed.body.prefix(20))
+        let label = originSummary(for: item) ?? String(ParsedTitle.parse(item.title).body.prefix(20))
         do {
             let db = try DB()
             try db.removeInboxRule(kind: "allow_chat", value: cid)
             try db.addInboxRule(kind: "mute_chat", value: cid, label: label)
-            // Also ignore this item and any other pending 待确认 items from the same chat
+            // Muting a source must not discard accepted tasks or pending remote writes.
             let sameChatPending = rows.filter {
-                $0.phase.isEmpty && ($0.id == item.id || ($0.plan.lane == 2 && extractFeishuChatID($0.source) == cid))
+                $0.phase.isEmpty && $0.plan.lane == 2 && !$0.isFeishuTask && $0.pendingFeishu == nil &&
+                    extractFeishuChatID($0.source) == cid
             }
             var ignoredCount = 0
             for t in sameChatPending where t.state != "已忽略" {
-                try db.save(t, title: t.title, state: "已忽略", due: t.due, priority: t.priority, note: "屏蔽来源群")
+                try db.save(t, title: t.title, state: "已忽略", due: t.due, priority: t.priority, note: "屏蔽来源会话")
                 ignoredCount += 1
             }
             reload()
-            showToast("已屏蔽该群（非@不提醒），并忽略同群 \(ignoredCount) 项待确认")
+            showToast("已屏蔽此会话，并忽略 \(ignoredCount) 项待确认")
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
@@ -1243,13 +1257,10 @@ final class AppState: ObservableObject {
     func unmuteChat(_ chatID: String, isAuto: Bool) {
         do {
             let db = try DB()
-            if isAuto {
-                try db.addInboxRule(kind: "allow_chat", value: chatID, label: "手动恢复")
-            } else {
-                try db.removeInboxRule(kind: "mute_chat", value: chatID)
-            }
+            if !isAuto { try db.removeInboxRule(kind: "mute_chat", value: chatID) }
+            try db.addInboxRule(kind: "allow_chat", value: chatID, label: "手动恢复")
             reload()
-            showToast("已恢复该群聊的正常采集")
+            showToast("已恢复该会话的识别")
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
@@ -1274,6 +1285,41 @@ final class AppState: ObservableObject {
             showToast("已移除屏蔽词「\(kw)」")
         } catch {
             showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    // Scans run independently of task sync. Stop is allowed while Codex is
+    // processing a batch. The bridge checks the opt-in again before committing.
+    func runChatInbox(_ command: ChatInboxCommand) {
+        guard !changingChatSettings, !scanningChats || command == .disable else { return }
+        let wasEnabled = chatInbox.enabled
+        if command == .scan {
+            guard wasEnabled else { return }
+            scanningChats = true
+        } else {
+            changingChatSettings = true
+        }
+        let home = DB.directory.path
+        DispatchQueue.global(qos: .utility).async {
+            let failure = FeishuBridge.chatError(command, home: home)
+            DispatchQueue.main.async {
+                self.finishChatInbox(command, wasEnabled: wasEnabled, failure: failure)
+            }
+        }
+    }
+
+    private func finishChatInbox(_ command: ChatInboxCommand, wasEnabled: Bool, failure: String?) {
+        if command == .scan {
+            scanningChats = false
+            nextChatScan = Date().addingTimeInterval(180)
+            if chatInbox.enabled && !changingChatSettings { chatBridgeError = failure }
+        } else {
+            changingChatSettings = false
+            chatBridgeError = failure
+        }
+        reload()
+        if !wasEnabled && chatInbox.enabled && failure == nil {
+            runChatInbox(.scan)
         }
     }
 
@@ -1316,28 +1362,14 @@ final class AppState: ObservableObject {
         if !automatic { importMessage = "正在处理飞书请求…" }
         let home = DB.directory.path
         DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            p.arguments = ["-I", "-B", script.path, command.rawValue]
-            var env = ProcessInfo.processInfo.environment
-            env["WORKBOARD_HOME"] = home
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            p.environment = env
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardInput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
             var success = false
             var message = "操作失败，请检查 Python 3 和 lark-cli 的安装与登录状态。"
             do {
-                try p.run()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                if p.terminationStatus == 0, command.isImport, let count = result?["count"] as? Int {
+                let (status, result) = try FeishuBridge.invoke(script: script, mode: command.rawValue, home: home)
+                if status == 0, command.isImport, let count = result?["count"] as? Int {
                     success = true
                     message = command == .tasks ? "新增 \(count) 条待确认，已有任务保持不变。" : "已导入未来 7 天的 \(count) 段日历占用。"
-                } else if p.terminationStatus == 0, !command.isImport,
+                } else if status == 0, !command.isImport,
                           let text = result?["message"] as? String,
                           let enabled = result?["enabled"] as? Bool, enabled == (command != .disable) {
                     success = true

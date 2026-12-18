@@ -132,12 +132,12 @@ struct InspectorView: View {
                                         Button {
                                             app.muteSourceChat(for: item)
                                         } label: {
-                                            Label("屏蔽此群", systemImage: "bell.slash")
+                                            Label("屏蔽此会话", systemImage: "bell.slash")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                         .buttonStyle(.plain)
-                                        .help("忽略并降噪此来源群的非 @我 消息")
+                                        .help("忽略并降噪此会话的非 @我 消息")
                                     }
                                 }
                             case .localPath(let url, let name):
@@ -459,7 +459,14 @@ struct InspectorView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { syncFields(from: item) }
         .onChange(of: item.id) { syncFields(from: item) }
-        .onChange(of: item.version) { syncFields(from: item) }
+        // A timeline refresh must not discard a draft or unrelated changes.
+        .onChange(of: item.version) {
+            history = (try? DB().readHistory(taskID: item.id, limit: 16)) ?? []
+        }
+        .onChange(of: item.title) { title = item.title }
+        .onChange(of: item.state) { status = item.state }
+        .onChange(of: item.priority) { pin = item.priority == 1 }
+        .onChange(of: item.due) { syncDue(from: item) }
         .onChange(of: app.nudgeTargetTaskID) {
             if app.nudgeTargetTaskID == item.id {
                 applyNudgePreset(for: item)
@@ -520,6 +527,16 @@ struct InspectorView: View {
         .controlSize(.mini)
     }
 
+    private func syncDue(from t: Item) {
+        if let d = boardDay(t.due) {
+            due = d
+            hasDue = true
+        } else {
+            hasDue = false
+            due = Date()
+        }
+    }
+
     private func syncFields(from t: Item) {
         title = t.title
         status = t.state
@@ -528,13 +545,7 @@ struct InspectorView: View {
         errorMessage = ""
         showDelegationBuilder = false
         delegateBody = ""
-        if let d = boardDay(t.due) {
-            due = d
-            hasDue = true
-        } else {
-            hasDue = false
-            due = Date()
-        }
+        syncDue(from: t)
         history = (try? DB().readHistory(taskID: t.id, limit: 16)) ?? []
         if app.nudgeTargetTaskID == t.id {
             applyNudgePreset(for: t)

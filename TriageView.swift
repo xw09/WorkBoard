@@ -161,7 +161,7 @@ struct TriageSheet: View {
                         processedCount += 1
                     }
                     if extractFeishuChatID(item.source) != nil {
-                        triageBtn(key: "S", title: "屏蔽此群", color: .red) {
+                        triageBtn(key: "S", title: "屏蔽此会话", color: .red) {
                             app.muteSourceChat(for: item)
                             processedCount += 1
                         }

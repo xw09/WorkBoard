@@ -55,14 +55,14 @@ final class SystemNotificationManager: NSObject, UNUserNotificationCenterDelegat
             }
         }
 
-        // 2. New peer reply on waiting tasks
-        for item in app.rows where item.plan.lane == 1 {
+        // 2. New follow-up on an active card
+        for item in app.rows where item.plan.lane != 3 {
             if let alert = app.unseenReplyAlert(for: item) {
                 let key = "reply-\(item.id)-\(Int(alert.at))"
                 if sentKeys.insert(key).inserted {
                     post(
                         id: key,
-                        title: "💬 \(alert.sender) 回复了 \(item.key)",
+                        title: "💬 \(item.key) 有新进展",
                         body: alert.preview,
                         taskID: item.id
                     )

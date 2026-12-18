@@ -36,6 +36,9 @@ struct SidebarView: View {
                     if app.feishuSyncEnabled || app.feishuTaskCount > 0 {
                         filterRow(.feishuTasks, title: "飞书任务", icon: "checklist", count: app.feishuTaskCount, tint: .indigo)
                     }
+                    if app.chatInbox.enabled || app.chatTaskCount > 0 || app.filter == .chatInbox {
+                        filterRow(.chatInbox, title: "聊天待办", icon: "bubble.left.and.bubble.right", count: app.chatTaskCount, tint: .teal)
+                    }
                     if app.delegatedCount > 0 { filterRow(.delegated, title: "飞书跟进中", icon: "paperplane.fill", count: app.delegatedCount, tint: .blue) }
                 } header: {
                     Text("智能筛选")
@@ -121,7 +124,7 @@ struct SidebarView: View {
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
                 app.filter = filter
-                if filter == .feishuTasks {
+                if filter == .feishuTasks || filter == .chatInbox {
                     app.search = ""
                     app.confirmSubFilter = .all
                 }
@@ -140,7 +143,7 @@ struct SidebarView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
-                if count > 0 || filter == .feishuTasks {
+                if count > 0 || filter == .feishuTasks || filter == .chatInbox {
                     Text("\(count)")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
@@ -244,12 +247,18 @@ struct SidebarView: View {
                     .help("查看待写入飞书的任务和冲突，含已归档任务")
                 }
 
-                if let st = app.inboxStats, let msgs = st.messages, let chats = st.chats {
-                    let mutedCnt = app.autoMutedChats.count + app.manualMutedChats.count
-                    Text("收件箱：\(chats) 群 · \(msgs) 条 · 降噪 \(mutedCnt) 群")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                if app.chatInbox.enabled || app.chatError != nil {
+                    Button { app.showFilterSheet = true } label: {
+                        let warning = app.chatError != nil
+                        let time = app.chatInbox.lastCheck ?? "等待首次检查"
+                        Label(app.scanningChats ? "正在检查飞书聊天…" : (warning ? "聊天识别异常 · 查看" : "聊天识别 \(time)"),
+                              systemImage: warning ? "exclamationmark.triangle.fill" : "bubble.left.and.bubble.right")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(warning ? Color.orange : .secondary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .help(app.chatError ?? "查看聊天识别记录与设置")
                 }
 
                 HStack(spacing: 6) {
@@ -262,7 +271,7 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("打开看板设置、飞书同步与导入")
+                    .help("打开看板设置、飞书聊天识别、同步与导入")
 
                     Button {
                         app.showDigestSheet = true
@@ -684,6 +693,10 @@ struct WorkBoard: App {
                     if app.feishuSyncEnabled { app.runFeishu(.sync) }
                     else { app.showFilterSheet = true }
                 }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(app.isSyncingFeishu)
+                if app.chatInbox.enabled {
+                    Button("立即检查飞书聊天") { app.runChatInbox(.scan) }
+                        .disabled(app.scanningChats || app.changingChatSettings)
+                }
                 Button("看板设置…") { app.showFilterSheet = true }.keyboardShortcut(",", modifiers: .command)
                 Button("切换右侧详情检查器") {
                     withAnimation { app.inspectorVisible.toggle() }
